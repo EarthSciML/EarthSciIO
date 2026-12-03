@@ -94,11 +94,11 @@ const QUAD = [
 # the two-writer split used below
 const LA, LB = Dict("lat" => (0, 2)), Dict("lat" => (2, 6))
 
-function _open_quad(store, schema)
+function _open_quad(store, schema; group = nothing)
     return [
         write_open!(
             ZW, nothing, store, schema; role = role, n_writers = 4, id = id,
-            region = rg
+            region = rg, group = group
         ) for (role, id, rg) in QUAD
     ]
 end
@@ -155,7 +155,7 @@ end
     @test m1 isa OutputManifest && m1.n_records == 5
 
     quad = joinpath(dir, "quad")
-    hs = _open_quad(quad, s)
+    hs = _open_quad(dir, s; group = "quad")
     for r in 0:2
         _quad_rec!(hs, r)
     end

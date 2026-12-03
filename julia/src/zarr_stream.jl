@@ -685,6 +685,11 @@ _ntime_shape(h::ZarrWriteHandle) = _indexed(h) ? _ntime(h) : length(h.committed_
 # indexed mode), and every variable's and static's `zarr.json`.
 function _create_metadata!(h::ZarrWriteHandle)
     s, base, lk = h.schema, h.base, _locked(h)
+    _check_output_node(base, "group")
+    _check_output_node(joinpath(base, s.time_dim), "array")
+    for (name, _) in Iterators.flatten((s.coords, s.vars, s.statics))
+        _check_output_node(joinpath(base, name), "array")
+    end
     _maybe_locked(lk, base, "__group__") do
         _write_json(base, "zarr.json", _group_meta_dict(s))
     end
@@ -1066,14 +1071,14 @@ end
 function write_open!(
         ::ZarrWriter, store, base_url::AbstractString, schema::OutputSchema;
         role::Symbol = :single, n_writers::Integer = 1, id::Integer = 0,
-        region = nothing
+        region = nothing, group::Union{Nothing, AbstractString} = nothing
     )
     _check_schema(schema)
     r = _check_region(region, schema)                    # before any I/O
     _check_role(role, Int(n_writers), Int(id), r, schema)
-    role === :contributor && return _join(base_url, schema, Int(n_writers), Int(id), r)
+    base = _output_group_base(base_url, group; create_parents = role !== :contributor)
+    role === :contributor && return _join(base, schema, Int(n_writers), Int(id), r)
 
-    base = _output_base(base_url)
     mkpath(base)
     v1 = role === :single && schema.time_mode === :append && isempty(schema.statics)
     h = _new_handle(base, schema, role, Int(n_writers), 0, r, v1 ? 1 : 2, rfc3339_utc())
@@ -1084,8 +1089,7 @@ function write_open!(
 end
 
 # A contributor opens the store the owner created (spec §5.1 `join`).
-function _join(base_url, schema::Union{OutputSchema, Nothing}, n::Int, id::Int, r::_Region)
-    base = _output_base(base_url)
+function _join(base, schema::Union{OutputSchema, Nothing}, n::Int, id::Int, r::_Region)
     m = read_output_manifest(base)
     m === nothing && error("join: no output manifest at $base (the owner creates the store first)")
     m isa AbstractDict || error(
@@ -1114,9 +1118,10 @@ end
 function write_resume(
         ::ZarrWriter, store, base_url::AbstractString;
         role::Symbol = :single, n_writers::Integer = 1, id::Integer = 0,
-        region = nothing, at = nothing, schema = nothing
+        region = nothing, at = nothing, schema = nothing,
+        group::Union{Nothing, AbstractString} = nothing
     )
-    base = _output_base(base_url)
+    base = _output_group_base(base_url, group)
     m = read_output_manifest(base)
     m === nothing && error("resume: no output manifest at $base")
     v1 = m isa OutputManifest

@@ -18,11 +18,15 @@ abstract type Writer end
 
 """
     write_open!(w, store, base_url, schema; role = :single, n_writers = 1, id = 0,
-                region = nothing) -> handle
+                region = nothing, group = nothing) -> handle
 
 Open an output store at `base_url` and return an opaque write handle threaded
 through the other `write_*` calls. `store` is the output Store (local FS);
 `schema` is an [`OutputSchema`].
+
+For `ZarrWriter`, `group` selects a slash-separated path such as
+`"components/atmosphere"` within the store. Each group has its own schema and
+output manifest. The single writer or owner creates any missing parent groups.
 
 `role` (spec/writer.md §5): `:single` (one writer, `write_flush!` commits),
 `:owner` (writer 0 of `n_writers`: creates the group, coordinates, every array's
@@ -94,10 +98,11 @@ function write_invalidate_statics! end
 
 """
     write_resume(w, store, base_url; role = :single, n_writers = 1, id = 0,
-                 region = nothing, at = nothing, schema = nothing) -> handle
+                 region = nothing, at = nothing, schema = nothing, group = nothing) -> handle
 
 Reopen a store after preemption (spec/writer.md §7); in append mode committed
-records with `t > at` are discarded."""
+records with `t > at` are discarded. Pass the same `group` to resume a stream
+inside a Zarr hierarchy."""
 function write_resume end
 
 """

@@ -141,6 +141,73 @@ end
     @test isapprox(t.data[1, 2, 2], _cell(3, 3, 4); atol = WTOL)
 end
 
+@testset "zarr writer: independent per-grid streams in one hierarchy" begin
+    mktempdir() do dir
+        base = joinpath(dir, "coupled.zarr")
+        url = "file://" * base
+        w = ZarrWriter()
+        atmosphere = write_open!(w, nothing, url, _demo_schema(); group = "components/atmosphere")
+        ocean_schema = OutputSchema(;
+            dims = ["ocean_time" => 0, "depth" => 2], time_dim = "ocean_time",
+            coords = ["depth" => ([10.0, 20.0], Dict("units" => "m"))],
+            vars = ["temp" => OutputVar(["ocean_time", "depth"], Float64)],
+            chunk_shape = Dict("ocean_time" => 1, "depth" => 2),
+            shard_shape = Dict("ocean_time" => 2, "depth" => 2),
+        )
+        parent_meta = joinpath(base, "components", "zarr.json")
+        parent = Dict(JSON.parsefile(parent_meta))
+        @test JSON.parsefile(joinpath(base, "zarr.json"))["node_type"] == "group"
+        @test parent["node_type"] == "group"
+        parent["attributes"] = Dict("title" => "grids")
+        write(parent_meta, JSON.json(parent))
+        ocean = write_open!(w, nothing, base, ocean_schema; group = "components/ocean")
+
+        write_record!(w, atmosphere, 10.0, Dict("temp" => fill(1.0, 3, 4)))
+        write_record!(w, ocean, 60.0, Dict("temp" => [3.0, 4.0]))
+        write_close!(w, atmosphere)
+        write_close!(w, ocean)
+
+        atmosphere = write_resume(w, nothing, url; group = "components/atmosphere")
+        write_record!(w, atmosphere, 20.0, Dict("temp" => fill(2.0, 3, 4)))
+        write_close!(w, atmosphere)
+
+        atmosphere_base = joinpath(base, "components", "atmosphere")
+        ocean_base = joinpath(base, "components", "ocean")
+        @test JSON.parsefile(parent_meta)["attributes"] == Dict("title" => "grids")
+        @test read_output_manifest(base) === nothing
+        @test read_output_manifest(atmosphere_base).n_records == 2
+        @test read_output_manifest(ocean_base).n_records == 1
+        @test read_record(atmosphere_base, "temp", 0) == fill(1.0, 3, 4)
+        @test read_record(atmosphere_base, "temp", 1) == fill(2.0, 3, 4)
+        cache = Cache(LocalStore(joinpath(dir, "cache")); offline = false)
+        ds = read_store(
+            ZarrReader(), cache, "file://" * ocean_base;
+            variables = ["temp", "ocean_time", "depth"]
+        )
+        @test ds.variables["temp"].data == [3.0 4.0]
+        @test ds.variables["ocean_time"].data == [60.0]
+        @test ds.variables["depth"].data == [10.0, 20.0]
+    end
+end
+
+@testset "zarr writer: group paths reject collisions with arrays and reserved names" begin
+    mktempdir() do dir
+        base = joinpath(dir, "collisions.zarr")
+        w, schema = ZarrWriter(), _demo_schema()
+        for group in ("", "/temp", "a//b", "../temp", "a/.", "tmp", "__reserved", "zarr.json")
+            @test_throws ArgumentError write_open!(w, nothing, base, schema; group)
+        end
+        @test !ispath(base)
+
+        write_close!(w, write_open!(w, nothing, base, schema; group = "temp"))
+        @test_throws ArgumentError write_open!(w, nothing, base, schema)
+        @test_throws ArgumentError write_open!(w, nothing, base, schema; group = "temp/temp")
+        @test_throws ArgumentError write_open!(w, nothing, base, schema; group = "temp/temp/grid")
+        @test JSON.parsefile(joinpath(base, "temp", "zarr.json"))["node_type"] == "group"
+        @test JSON.parsefile(joinpath(base, "temp", "temp", "zarr.json"))["node_type"] == "array"
+    end
+end
+
 @testset "zarr writer: checkpoint profile is lossless" begin
     dir = mktempdir()
     base_url = "file://" * joinpath(dir, "ckpt.zarr")

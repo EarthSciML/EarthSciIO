@@ -366,7 +366,7 @@ On `wasm32` only `Role::Single` is accepted. `write_zarr_v3` and
 ### Julia
 
 `write_open!(w, store, base_url, schema; role = :single, n_writers = 1, id = 0,
-region = nothing)` (roles `:single`, `:owner`, `:contributor`; a contributor's
+region = nothing, group = nothing)` (roles `:single`, `:owner`, `:contributor`; a contributor's
 open reads the manifest and checks `schema`'s fingerprint); `write_record!(w, h,
 t, arrays; region = nothing)` (a non-`nothing` `region` must equal the bound
 region, and the call returns the record index); `write_record_at!`,
@@ -378,6 +378,15 @@ region, and the call returns the record index); `write_record_at!`,
 Regions use the wire form `"lat" => (0, 48)`, 0-based half-open. Single-writer
 v1 behaviour and its locks are unchanged; multi-writer stores take no metadata
 locks (the owner is the only metadata writer).
+
+For coupled output on a local or parallel filesystem, open a stream per grid
+with the same `base_url` and a distinct relative `group` path, such as
+`"components/atmosphere"` and `"components/ocean"`. Writers create Zarr v3
+metadata for missing parent groups and preserve existing parent attributes.
+Each stream commits its own manifest, dimensions and time coordinate within
+its group. Contributors and `write_resume` use the same `group` path. To read
+one stream with `ZarrReader` or the manifest and read-back functions, pass the
+path or URL of the group. `group = nothing` selects the root.
 
 ### Python
 
