@@ -195,6 +195,45 @@ def test_region_tiling_equals_single_writer_bitwise(tmp_path):
         assert got[nm].tobytes() == want.tobytes()
 
 
+def test_independent_streams_in_nested_groups(tmp_path):
+    path = tmp_path / "coupled.zarr"
+    base = path.as_uri()
+    sch = schema()
+    w = ZarrWriter()
+    atmosphere = w.write_open(base, sch, group="components/atmosphere")
+    root = zarr.open_group(str(path), mode="a")
+    root["components"].attrs["title"] = "grids"
+    ocean = w.write_open(base, sch, group="components/ocean")
+
+    w.write_record(atmosphere, 10.0, arrays(sch, 0))
+    w.write_record(ocean, 60.0, arrays(sch, 2))
+    w.write_close(atmosphere)
+    w.write_close(ocean)
+
+    atmosphere = w.write_resume(base, group="components/atmosphere")
+    w.write_record(atmosphere, 20.0, arrays(sch, 1))
+    w.write_close(atmosphere)
+
+    root = zarr.open_group(str(path), mode="r")
+    assert root["components"].attrs["title"] == "grids"
+    np.testing.assert_array_equal(root["components/atmosphere/time"][:], [10.0, 20.0])
+    np.testing.assert_array_equal(root["components/ocean/time"][:], [60.0])
+    np.testing.assert_array_equal(
+        read_record(f"{base}/components/ocean", "temperature", 0), arrays(sch, 2)["temperature"]
+    )
+    assert not (path / "output_manifest.json").exists()
+
+    with pytest.raises(ValueError, match="must be a v3 group"):
+        w.write_open(base, sch, group="components/atmosphere/time/nested")
+    with pytest.raises(ValueError, match="must be a v3 array"):
+        w.write_open(
+            base, schema(vars_=[("ocean", OutputVar(["time"], "float64"))]), group="components"
+        )
+    with pytest.raises(ValueError, match="invalid Zarr output group path"):
+        w.write_open(base, sch, group="../stray")
+    np.testing.assert_array_equal(root["components/atmosphere/time"][:], [10.0, 20.0])
+
+
 def test_misaligned_region_raises_before_any_io(tmp_path):
     sch = schema()
     w = ZarrWriter()
@@ -813,8 +852,9 @@ def test_memory_store_multi_writer(tmp_path):
     sch = schema(statics=STATICS)
     w = ZarrWriter()
     r0, r1 = {"lat": (0, 4)}, {"lat": (4, 6)}
-    h0 = w.write_open(base, sch, role="owner", n_writers=2, region=r0)
-    h1 = w.write_open(base, sch, role="contributor", id=1, region=r1)
+    group = "components/ocean"
+    h0 = w.write_open(base, sch, role="owner", n_writers=2, region=r0, group=group)
+    h1 = w.write_open(base, sch, role="contributor", id=1, region=r1, group=group)
     for r in range(3):
         w.write_record(h0, DT * r, arrays(sch, r, r0))
         w.write_record(h1, DT * r, arrays(sch, r, r1, True))
@@ -824,10 +864,11 @@ def test_memory_store_multi_writer(tmp_path):
     m = w.write_close(h0, [tok])
     assert m["n_records"] == 3
     full = gen(100, 2, "float64", [range(NLAT), range(NLON)])
-    assert read_record(base, "temperature", 2).tobytes() == full.tobytes()
-    assert read_blob(base, "static", 1, "rng") == b"abc"
-    h = w.write_resume(base, role="owner", n_writers=1, at=DT)
-    assert read_output_manifest(base)["n_records"] == 2
+    group_base = f"{base}/{group}"
+    assert read_record(group_base, "temperature", 2).tobytes() == full.tobytes()
+    assert read_blob(group_base, "static", 1, "rng") == b"abc"
+    h = w.write_resume(base, role="owner", n_writers=1, at=DT, group=group)
+    assert read_output_manifest(group_base)["n_records"] == 2
     assert h.n_committed == 2
 
 

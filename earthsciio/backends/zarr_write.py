@@ -311,6 +311,8 @@ class ZarrWriter:
         n_writers: int = 1,
         id: int = 0,
         region: dict[str, tuple[int, int]] | None = None,
+        *,
+        group: str | None = None,
     ):
         """Open a store for writing. ``role="single"`` / ``"owner"`` CREATE it
         (group, coordinates, every array's ``zarr.json``; a v2 store also gets
@@ -320,11 +322,12 @@ class ZarrWriter:
         shard-aligned) is this writer's block; ``None`` = the whole extent.
         ``n_writers`` is the owner's writer count (advisory for a contributor,
         checked only when > 1); ``id`` the contributor's writer id.
+        ``group`` selects a relative Zarr group such as ``components/ocean``.
         Returns the handle threaded through the rest of the lifecycle."""
         from . import zarr_stream
 
         return zarr_stream.open_writer(
-            base_url, schema, role=role, n_writers=n_writers, id=id, region=region
+            base_url, schema, role=role, n_writers=n_writers, id=id, region=region, group=group
         )
 
     def write_resume(
@@ -335,15 +338,18 @@ class ZarrWriter:
         id: int = 0,
         region: dict[str, tuple[int, int]] | None = None,
         at: float | None = None,
+        *,
+        group: str | None = None,
     ):
         """Reopen a store after preemption (``spec/writer.md`` §7): in
         ``append`` mode the committed records are truncated to ``t <= at``
         (``at=None`` keeps all) and this writer's region of the open time shard
-        is reloaded, so later records continue the stream bitwise."""
+        is reloaded, so later records continue the stream bitwise. Pass the
+        same ``group`` used at open for a stream inside a Zarr hierarchy."""
         from . import zarr_stream
 
         return zarr_stream.resume_writer(
-            base_url, role=role, n_writers=n_writers, id=id, region=region, at=at
+            base_url, role=role, n_writers=n_writers, id=id, region=region, at=at, group=group
         )
 
     def write_record(self, h, t: float, arrays: dict[str, Any], region=None) -> int:

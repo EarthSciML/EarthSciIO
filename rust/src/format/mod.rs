@@ -41,6 +41,7 @@ mod parquet;
 mod shapefile;
 #[cfg(not(target_arch = "wasm32"))]
 mod zarr;
+mod zarr_group;
 #[cfg(all(feature = "object-store", not(target_arch = "wasm32")))]
 mod zarr_object_store;
 #[cfg(all(target_arch = "wasm32", feature = "opfs"))]
@@ -66,6 +67,7 @@ pub use parquet::ParquetReader;
 pub use shapefile::ShapefileReader;
 #[cfg(not(target_arch = "wasm32"))]
 pub use zarr::ZarrReader;
+pub use zarr_group::ZarrGroupStore;
 #[cfg(all(feature = "object-store", not(target_arch = "wasm32")))]
 pub use zarr_object_store::{
     array_shape_object_store, read_store_options, read_zarr_object_store,

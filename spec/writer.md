@@ -40,6 +40,12 @@ codec change: the on-disk layout of every array is the v1 layout.
 - Profiles: `diagnostic` (Blosc zstd 5 + shuffle), `checkpoint` (Blosc zstd 7 +
   shuffle), `wasm` (plain v3 zstd 5). All are lossless.
 
+Coupled runs can open a stream per grid within one hierarchy. Use distinct
+relative group paths such as `components/atmosphere` and `components/ocean`.
+Each group keeps its own schema, time coordinate and output manifest. Group
+creation installs any missing Zarr v3 ancestor metadata and preserves the
+attributes of existing parents. Writers for one group use the same group path.
+
 ## 2. dtypes
 
 `float64`, `float32`, `int32`, `int64`, `uint8` MUST be supported for streaming
@@ -363,6 +369,11 @@ On `wasm32` only `Role::Single` is accepted. `write_zarr_v3` and
 `write_all_to_store` are `create(Single)` → one `write_record` per time step →
 `close`.
 
+Use `ZarrGroupStore::create(store.clone(), "components/ocean")` to prepare a
+group and pass the returned store to `ZarrStreamWriter::create`. Use the view
+returned by `ZarrGroupStore::open` for `join`, `resume` and committed read-back.
+Use the subgroup's URL as `base_url` when opening its writer.
+
 ### Julia
 
 `write_open!(w, store, base_url, schema; role = :single, n_writers = 1, id = 0,
@@ -379,27 +390,28 @@ Regions use the wire form `"lat" => (0, 48)`, 0-based half-open. Single-writer
 v1 behaviour and its locks are unchanged; multi-writer stores take no metadata
 locks (the owner is the only metadata writer).
 
-For coupled output on a local or parallel filesystem, open a stream per grid
-with the same `base_url` and a distinct relative `group` path, such as
-`"components/atmosphere"` and `"components/ocean"`. Writers create Zarr v3
-metadata for missing parent groups and preserve existing parent attributes.
-Each stream commits its own manifest, dimensions and time coordinate within
-its group. Contributors and `write_resume` use the same `group` path. To read
-one stream with `ZarrReader` or the manifest and read-back functions, pass the
-path or URL of the group. `group = nothing` selects the root.
+Use the same `base_url` and a distinct `group` for each grid on a local or
+parallel filesystem. Pass the same `group` to contributor opens and
+`write_resume`. To read one stream with `ZarrReader` or the manifest and
+read-back functions, pass the path or URL of the group. `group = nothing`
+selects the root.
 
 ### Python
 
 `ZarrWriter.write_open(base_url, schema, role="single", n_writers=1, id=0,
-region=None)`; `write_record(h, t, arrays, region=None)` → index;
+region=None, *, group=None)`; `write_record(h, t, arrays, region=None)` → index;
 `write_record_at`, `write_static`, `write_blob`, `write_flush(h) ->
 CommitToken`, `write_commit(h, tokens)`, `write_invalidate`,
 `write_invalidate_statics`, `write_resume(base_url, role=…, n_writers=…, id=…,
-region=…, at=None)`, `write_close(h, tokens=())`; module functions
+region=…, at=None, group=None)`, `write_close(h, tokens=())`; module functions
 `read_output_manifest`, `read_record`, `read_static`, `read_blob`. Regions are
 `{"lat": (0, 48)}`. `OutputSchema` gains `statics`, `time_mode`
 (`"append"` or `IndexedTime(times)`) and `uint8`. Errors:
 `earthsciio.errors.RegionNotShardAligned`, `earthsciio.errors.CommitError`.
+
+Use `group` with the shared `base_url` to create, join or resume a grid's
+stream. Pass the subgroup's path or URL to `ZarrReader` or the read-back
+functions. `group=None` opens the root for a standalone stream.
 
 ## 10. Conformance (`conformance/write_spec_v2.json`)
 

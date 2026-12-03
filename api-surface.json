@@ -521,6 +521,14 @@
       }
     },
     {
+      "name": "zarr_group_store",
+      "kind": "type",
+      "tier": "stable",
+      "bindings": {
+        "rust": "ZarrGroupStore"
+      }
+    },
+    {
       "name": "stream_schema",
       "kind": "type",
       "tier": "stable",

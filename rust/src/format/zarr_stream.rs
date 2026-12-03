@@ -40,6 +40,7 @@ use sha2::{Digest, Sha256};
 use zarrs::array::{Array, ArrayMetadata, ArraySubset};
 use zarrs::storage::{Bytes, ReadableStorageTraits, ReadableWritableStorageTraits, StoreKey};
 
+use super::zarr_group::check_group;
 use super::zarr_write::{err, profile, set_json, sharding_codec, CodecProfile, WriteCoord};
 use crate::error::{Error, Result};
 
@@ -782,7 +783,10 @@ where
     })
 }
 
-fn get_json<S: ReadableStorageTraits + ?Sized>(store: &S, key: &str) -> Result<Option<Value>> {
+pub(super) fn get_json<S: ReadableStorageTraits + ?Sized>(
+    store: &S,
+    key: &str,
+) -> Result<Option<Value>> {
     let k = StoreKey::new(key).map_err(|e| err(format!("invalid store key '{key}': {e}")))?;
     match store.get(&k).map_err(|e| err(format!("read {key}: {e}")))? {
         None => Ok(None),
@@ -1537,6 +1541,21 @@ where
     fn write_layout(&mut self) -> Result<()> {
         let schema = self.geo.schema.clone();
         let codec = self.geo.codec;
+        check_group(self.store.as_ref(), "")?;
+        let names = schema.coords.iter().map(|c| &c.name).chain(
+            schema
+                .vars
+                .iter()
+                .chain(&schema.statics)
+                .map(|var| &var.name),
+        );
+        for name in names {
+            if get_json(self.store.as_ref(), &format!("{name}/zarr.json"))?
+                .is_some_and(|meta| meta["node_type"] != "array")
+            {
+                return Err(err(format!("Zarr output at '{name}' must be a v3 array")));
+            }
+        }
         let group = json!({
             "zarr_format": 3,
             "node_type": "group",

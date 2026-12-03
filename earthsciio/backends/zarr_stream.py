@@ -259,6 +259,40 @@ def _put_bytes(store, key: str, data: bytes) -> None:
     sync(store.set(key, default_buffer_prototype().buffer.from_bytes(data)))
 
 
+def _group_base(base_url: str, group: str | None) -> str:
+    if group is None:
+        return base_url
+    for part in group.split("/"):
+        if (
+            not part.strip(".")
+            or part.startswith("__")
+            or "\\" in part
+            or "\0" in part
+            or part in {"zarr.json", MANIFEST_KEY, "tmp", "locks", "blobs"}
+        ):
+            raise ValueError(f"invalid Zarr output group path {group!r}")
+    separator = "/" if base_url and not base_url.endswith("/") else ""
+    return f"{base_url}{separator}{group}"
+
+
+def _check_group_node(store, prefix: str, kind: str) -> None:
+    raw = _get_bytes(store, f"{prefix}zarr.json")
+    if raw is None:
+        if not any(
+            _get_bytes(store, f"{prefix}{key}") is not None for key in (".zgroup", ".zarray")
+        ):
+            return
+    else:
+        meta = json.loads(raw)
+        if (
+            isinstance(meta, dict)
+            and meta.get("zarr_format") == 3
+            and meta.get("node_type") == kind
+        ):
+            return
+    raise ValueError(f"Zarr output at {prefix or '/'} must be a v3 {kind}")
+
+
 def _read_manifest(store) -> dict[str, Any] | None:
     raw = _get_bytes(store, MANIFEST_KEY)
     return None if raw is None else json.loads(raw)
@@ -1380,6 +1414,8 @@ def open_writer(
     n_writers: int = 1,
     id: int = 0,
     region: Any | None = None,
+    *,
+    group: str | None = None,
 ) -> ZarrStreamHandle:
     """Create (``single`` / ``owner``) or join (``contributor``) a store.
     See :meth:`earthsciio.backends.zarr_write.ZarrWriter.write_open`."""
@@ -1388,12 +1424,29 @@ def open_writer(
     region = _norm_region(region)
     _check_region(schema, region)  # before any I/O
     _check_single_region(schema, role, region)
+    output_base = _group_base(base_url, group)
     if role == "contributor":
-        return _join(base_url, schema, n_writers, wid, region)
+        return _join(output_base, schema, n_writers, wid, region)
 
     import zarr
 
-    store, base = _open_store(base_url, create=True)
+    if group is None:
+        store, base = _open_store(output_base, create=True)
+        node = zarr.open_group(store=store, mode="w", zarr_format=3)
+    else:
+        root, _ = _open_store(base_url, create=False)
+        prefix = ""
+        _check_group_node(root, prefix, "group")
+        for part in group.split("/"):
+            prefix += f"{part}/"
+            _check_group_node(root, prefix, "group")
+        names = {schema.time_dim}
+        names.update(name for name, _ in (*schema.coords, *schema.vars, *schema.statics))
+        for name in sorted(names):
+            _check_group_node(root, f"{prefix}{name}/", "array")
+        # zarr creates missing ancestors and keeps existing tree nodes in append mode.
+        node = zarr.open_group(store=root, path=group, mode="a", zarr_format=3)
+        store, base = _open_store(output_base, create=False)
     version = 1 if (role == "single" and not schema.indexed and not schema.statics) else 2
     h = ZarrStreamHandle(
         store=store,
@@ -1406,13 +1459,12 @@ def open_writer(
         version=version,
     )
 
-    group = zarr.open_group(store=store, mode="w", zarr_format=3)
     if schema.attrs:
-        group.attrs.update(schema.attrs)
+        node.attrs.update(schema.attrs)
     compressor = _compressor(schema.profile)
 
     def _mk(name, dims, dtype, shape, attrs, values=None):
-        a = group.create_array(
+        a = node.create_array(
             name=name,
             shape=tuple(shape),
             chunks=tuple(schema.chunk_shape[d] for d in dims),
@@ -1535,6 +1587,8 @@ def resume_writer(
     id: int = 0,
     region: Any | None = None,
     at: float | None = None,
+    *,
+    group: str | None = None,
 ) -> ZarrStreamHandle:
     """Reopen a store after preemption (``spec/writer.md`` §7). ``append``:
     the committed records are truncated to those with ``t <= at`` (when that
@@ -1543,7 +1597,7 @@ def resume_writer(
     nothing is truncated and ``at`` must be ``None``."""
     role, n_writers, wid = _norm_role(role, n_writers, id)
     region = _norm_region(region)
-    h = _open_existing(base_url, role, n_writers, wid, region, None)
+    h = _open_existing(_group_base(base_url, group), role, n_writers, wid, region, None)
     if h.indexed:
         if at is not None:
             raise ValueError("resume of an indexed store takes at=None")
