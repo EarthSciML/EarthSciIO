@@ -54,6 +54,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Union
+from uuid import uuid4
 
 import numpy as np
 
@@ -259,29 +260,42 @@ def _put_bytes(store, key: str, data: bytes) -> None:
     sync(store.set(key, default_buffer_prototype().buffer.from_bytes(data)))
 
 
+def _valid_output_name(name: str) -> bool:
+    return (
+        bool(name.strip("."))
+        and not name.startswith("__")
+        and not any(c in name for c in ("/", "\\", "\0"))
+        and name
+        not in {
+            "zarr.json",
+            ".zgroup",
+            ".zarray",
+            ".zattrs",
+            ".zmetadata",
+            MANIFEST_KEY,
+            "tmp",
+            "locks",
+            "blobs",
+        }
+    )
+
+
 def _group_base(base_url: str, group: str | None) -> str:
     if group is None:
         return base_url
-    for part in group.split("/"):
-        if (
-            not part.strip(".")
-            or part.startswith("__")
-            or "\\" in part
-            or "\0" in part
-            or part in {"zarr.json", MANIFEST_KEY, "tmp", "locks", "blobs"}
-        ):
-            raise ValueError(f"invalid Zarr output group path {group!r}")
+    if not all(_valid_output_name(part) for part in group.split("/")):
+        raise ValueError(f"invalid Zarr output group path {group!r}")
     separator = "/" if base_url and not base_url.endswith("/") else ""
     return f"{base_url}{separator}{group}"
 
 
-def _check_group_node(store, prefix: str, kind: str) -> None:
+def _check_group_node(store, prefix: str, kind: str) -> bool:
     raw = _get_bytes(store, f"{prefix}zarr.json")
     if raw is None:
         if not any(
             _get_bytes(store, f"{prefix}{key}") is not None for key in (".zgroup", ".zarray")
         ):
-            return
+            return False
     else:
         meta = json.loads(raw)
         if (
@@ -289,8 +303,41 @@ def _check_group_node(store, prefix: str, kind: str) -> None:
             and meta.get("zarr_format") == 3
             and meta.get("node_type") == kind
         ):
-            return
+            return True
     raise ValueError(f"Zarr output at {prefix or '/'} must be a v3 {kind}")
+
+
+async def _root_array_paths(store) -> list[str]:
+    from zarr.core.buffer import default_buffer_prototype
+
+    prototype = default_buffer_prototype()
+    arrays = []
+    async for name in store.list_dir(""):
+        value = await store.get(f"{name}/zarr.json", prototype=prototype)
+        kind = json.loads(value.to_bytes()).get("node_type") if value is not None else None
+        if kind == "group" or await store.exists(f"{name}/.zgroup"):
+            raise ValueError("root contains Zarr subgroups; specify group to open a stream")
+        if kind == "array" or await store.exists(f"{name}/.zarray"):
+            arrays.append(name)
+    return arrays
+
+
+def _reset_root_output(store) -> None:
+    from zarr.core.sync import sync
+
+    arrays = sync(_root_array_paths(store))
+    # Only remove objects belonging to the root stream. A sibling's group
+    # can appear after the listing, so a recursive root delete is unsafe.
+    for name in (MANIFEST_KEY, "zarr.json", ".zgroup", ".zarray", ".zattrs", ".zmetadata"):
+        sync(store.delete(name))
+    for name in (*arrays, "blobs"):
+        sync(store.delete_dir(name))
+
+
+def _token_fingerprint(fingerprint: str, stream_id: str | None) -> str:
+    if stream_id is None:
+        return fingerprint
+    return "sha256:" + hashlib.sha256(f"{fingerprint}\n{stream_id}".encode()).hexdigest()
 
 
 def _read_manifest(store) -> dict[str, Any] | None:
@@ -599,6 +646,7 @@ class ZarrStreamHandle:
         wid: int,
         region: Region,
         version: int,
+        stream_id: str | None,
     ) -> None:
         self.store = store
         self.base = base
@@ -609,6 +657,7 @@ class ZarrStreamHandle:
         self.region = region
         self.version = version
         self.fingerprint = schema_fingerprint(schema)
+        self._token_fingerprint = _token_fingerprint(self.fingerprint, stream_id)
         self.S = schema.shard_shape[schema.time_dim]
         self.indexed = schema.indexed
         self.N = schema.time_mode.n_records if self.indexed else None
@@ -951,7 +1000,7 @@ class ZarrStreamHandle:
         tok = CommitToken(
             writer=self.writer_id,
             region=dict(self.region),
-            fingerprint=self.fingerprint,
+            fingerprint=self._token_fingerprint,
             records=sorted(self._pending_records.items()),
             statics=sorted(self._pending_statics),
             blobs=sorted(self._pending_blobs, key=_blob_sort),
@@ -982,10 +1031,9 @@ class ZarrStreamHandle:
             )
         tokens = sorted(tokens, key=lambda t: t.writer)
         for t in tokens:
-            if t.fingerprint != self.fingerprint:
+            if t.fingerprint != self._token_fingerprint:
                 raise CommitError(
-                    f"writer {t.writer}: schema fingerprint {t.fingerprint} != "
-                    f"the owner's {self.fingerprint}"
+                    f"writer {t.writer}: commit token fingerprint does not match this stream"
                 )
         # regions: same dims, aligned, disjoint, tiling the full extent
         rdims = set(tokens[0].region)
@@ -1369,6 +1417,7 @@ def _base_manifest(schema: OutputSchema, base: str, version: int) -> dict[str, A
             "chunk_shape": {d: schema.chunk_shape[d] for d in dims},
             "shard_shape": {d: schema.shard_shape[d] for d in dims},
             "created_at": _now(),
+            "stream_id": str(uuid4()),
         }
     )
     return common
@@ -1430,9 +1479,18 @@ def open_writer(
 
     import zarr
 
+    names = {schema.time_dim}
+    names.update(name for name, _ in (*schema.coords, *schema.vars, *schema.statics))
+    for name in sorted(names):
+        if not _valid_output_name(name):
+            raise ValueError(f"invalid Zarr output array name {name!r}")
+
+    from zarr.core.sync import sync
+
     if group is None:
         store, base = _open_store(output_base, create=True)
-        node = zarr.open_group(store=store, mode="w", zarr_format=3)
+        _reset_root_output(store)
+        node = zarr.open_group(store=store, mode="a", zarr_format=3)
     else:
         root, _ = _open_store(base_url, create=False)
         prefix = ""
@@ -1440,14 +1498,19 @@ def open_writer(
         for part in group.split("/"):
             prefix += f"{part}/"
             _check_group_node(root, prefix, "group")
-        names = {schema.time_dim}
-        names.update(name for name, _ in (*schema.coords, *schema.vars, *schema.statics))
-        for name in sorted(names):
-            _check_group_node(root, f"{prefix}{name}/", "array")
+        if _get_bytes(root, f"{prefix}{MANIFEST_KEY}") is not None:
+            raise ValueError(f"output stream already exists at {output_base}; use write_resume")
+        # Allow retry after an interrupted creation that published no manifest.
+        arrays = [
+            name for name in sorted(names) if _check_group_node(root, f"{prefix}{name}/", "array")
+        ]
+        for name in arrays:
+            sync(root.delete_dir(f"{prefix}{name}"))
         # zarr creates missing ancestors and keeps existing tree nodes in append mode.
         node = zarr.open_group(store=root, path=group, mode="a", zarr_format=3)
         store, base = _open_store(output_base, create=False)
     version = 1 if (role == "single" and not schema.indexed and not schema.statics) else 2
+    manifest = _base_manifest(schema, base, version)
     h = ZarrStreamHandle(
         store=store,
         base=base,
@@ -1457,6 +1520,7 @@ def open_writer(
         wid=wid,
         region=region,
         version=version,
+        stream_id=manifest.get("stream_id"),
     )
 
     if schema.attrs:
@@ -1474,7 +1538,7 @@ def open_writer(
             dimension_names=list(dims),
             fill_value=_v3_fill(dtype),
             attributes=dict(attrs) if attrs else None,
-            overwrite=True,
+            overwrite=False,
         )
         if values is not None and len(values):
             a[...] = values
@@ -1512,7 +1576,7 @@ def open_writer(
     for nm, ov in schema.statics:
         _mk(nm, ov.dims, ov.dtype, [dimlen[d] for d in ov.dims], ov.attrs)
 
-    h._base_manifest = _base_manifest(schema, base, version)
+    h._base_manifest = manifest
     if version == 2:
         h._write_manifest()  # commit_seq 0
     return h
@@ -1559,6 +1623,7 @@ def _open_existing(
         wid=wid,
         region=region,
         version=2 if v2 else 1,
+        stream_id=m.get("stream_id") if v2 else None,
     )
     h._base_manifest = {k: v for k, v in m.items()}
     h.time_coord = _get_bytes(store, f"{rebuilt.time_dim}/zarr.json") is not None

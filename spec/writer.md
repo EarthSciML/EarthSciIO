@@ -45,6 +45,9 @@ relative group paths such as `components/atmosphere` and `components/ocean`.
 Each group keeps its own schema, time coordinate and output manifest. Group
 creation installs any missing Zarr v3 ancestor metadata and preserves the
 attributes of existing parents. Writers for one group use the same group path.
+Create a stream in a fresh group, and resume it once it has a manifest. Array
+names are single Zarr node names within the stream's group. An array name
+cannot point into another group or use a reserved writer path.
 
 ## 2. dtypes
 
@@ -187,6 +190,10 @@ ascending, each with its `t`. `statics` and `blobs` likewise (statics sorted by
 name, blobs by `(scope, record, key)`). `objects` lists the store keys PUT (or,
 for an all-fill shard, erased) since the last token, sorted; it is advisory.
 `t` round-trips through JSON exactly (shortest round-trip float formatting).
+For a manifest with a `stream_id`, `fingerprint` is `sha256:` followed by
+the lowercase SHA-256 hex digest of the UTF-8 schema fingerprint, a newline,
+and the stream ID. For manifests without a stream ID, it is the schema
+fingerprint itself. The token shape is the same in both cases.
 
 ### 5.3 What `commit` verifies
 
@@ -195,7 +202,7 @@ All of the following, before writing anything. On any failure it raises
 nothing, and the committed state is unchanged.
 
 1. Exactly one token per writer id `0 .. n_writers-1`.
-2. Every token's fingerprint equals the owner's.
+2. Every token's fingerprint matches the owner's stream and schema.
 3. Every token names the same set of region dims; each region is aligned; the
    regions are pairwise disjoint (else *overlap* between writers `a` and `b`)
    and their volumes over the region dims sum to the full extent (else *gap*).
@@ -320,6 +327,7 @@ Readers MUST pin the label exactly.
 | `last_t` | the largest committed `t`, or `null` |
 | `n_records` | `shape[time]` (as `dims`) |
 | `schema_fingerprint` | §3.1 |
+| `stream_id` | A UUID assigned on create and retained on join and resume. Older v2 manifests may omit it. |
 | `time_mode` | `{"kind": "append"}` or `{"kind": "indexed", "n_records": N}` |
 | `writers` | `[{id, region}]`, ordered by id, as of the last commit (at `create`: the owner only) |
 | `records` | `{"committed": [[start, stop), …]}` — sorted disjoint half-open ranges of committed indices. In `indexed` mode also `"entries": [{index, t, committed, generation}]`, one per index `0..N-1`. |
@@ -372,7 +380,9 @@ On `wasm32` only `Role::Single` is accepted. `write_zarr_v3` and
 Use `ZarrGroupStore::create(store.clone(), "components/ocean")` to prepare a
 group and pass the returned store to `ZarrStreamWriter::create`. Use the view
 returned by `ZarrGroupStore::open` for `join`, `resume` and committed read-back.
-Use the subgroup's URL as `base_url` when opening its writer.
+Use the subgroup's URL as `base_url` when opening its writer. Filesystem
+parent creation is safe across processes. Backends that share parent creation
+across processes can supply a conditional put with `ZarrGroupStore::create_with`.
 
 ### Julia
 
@@ -387,8 +397,8 @@ region, and the call returns the record index); `write_record_at!`,
 `read_static`, `read_blob`, `read_output_manifest`. `OutputSchema` gains
 `statics`, `time_mode` (`:append` or `IndexedTime(times)`) and `UInt8`.
 Regions use the wire form `"lat" => (0, 48)`, 0-based half-open. Single-writer
-v1 behaviour and its locks are unchanged; multi-writer stores take no metadata
-locks (the owner is the only metadata writer).
+Group metadata creation uses a lock when a group can also be a parent.
+The owner writes the array metadata and manifest for a multi-writer stream.
 
 Use the same `base_url` and a distinct `group` for each grid on a local or
 parallel filesystem. Pass the same `group` to contributor opens and
@@ -411,7 +421,8 @@ region=…, at=None, group=None)`, `write_close(h, tokens=())`; module functions
 
 Use `group` with the shared `base_url` to create, join or resume a grid's
 stream. Pass the subgroup's path or URL to `ZarrReader` or the read-back
-functions. `group=None` opens the root for a standalone stream.
+functions. `group=None` opens the root for a standalone stream. If the root
+contains subgroups, select a group explicitly.
 
 ## 10. Conformance (`conformance/write_spec_v2.json`)
 

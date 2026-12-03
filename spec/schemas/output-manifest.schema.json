@@ -92,6 +92,7 @@
             "n_records": {"type": "integer", "minimum": 0},
             "created_at": {"type": "string"},
             "schema_fingerprint": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "stream_id": {"type": "string", "format": "uuid"},
             "time_mode": {
               "oneOf": [
                 {"type": "object", "required": ["kind"], "properties": {"kind": {"const": "append"}}, "additionalProperties": false},

@@ -173,6 +173,17 @@ end
 
         atmosphere_base = joinpath(base, "components", "atmosphere")
         ocean_base = joinpath(base, "components", "ocean")
+        @test_throws ArgumentError write_open!(
+            w, nothing, url, _demo_schema(); group = "components/atmosphere"
+        )
+        bad_schema = OutputSchema(;
+            dims = ["time" => 0], time_dim = "time",
+            vars = ["ocean/temp" => OutputVar(["time"], Float64)],
+            chunk_shape = Dict("time" => 1), shard_shape = Dict("time" => 1),
+        )
+        @test_throws ArgumentError write_open!(
+            w, nothing, base, bad_schema; group = "components"
+        )
         @test JSON.parsefile(parent_meta)["attributes"] == Dict("title" => "grids")
         @test read_output_manifest(base) === nothing
         @test read_output_manifest(atmosphere_base).n_records == 2

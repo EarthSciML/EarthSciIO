@@ -231,7 +231,38 @@ def test_independent_streams_in_nested_groups(tmp_path):
         )
     with pytest.raises(ValueError, match="invalid Zarr output group path"):
         w.write_open(base, sch, group="../stray")
+    with pytest.raises(ValueError, match="root contains Zarr subgroups"):
+        w.write_open(base, sch)
+    with pytest.raises(ValueError, match="already exists"):
+        w.write_open(base, sch, group="components/atmosphere")
+    with pytest.raises(ValueError, match="invalid Zarr output array name"):
+        w.write_open(
+            base,
+            schema(vars_=[("ocean/temperature", OutputVar(["time"], "float64"))]),
+            group="components",
+        )
     np.testing.assert_array_equal(root["components/atmosphere/time"][:], [10.0, 20.0])
+    np.testing.assert_array_equal(root["components/ocean/time"][:], [60.0])
+
+
+def test_group_commit_rejects_other_streams_token(tmp_path):
+    base = str(tmp_path / "shared.zarr")
+    w, sch = ZarrWriter(), schema()
+    r0, r1 = {"lat": (0, 4)}, {"lat": (4, 6)}
+
+    def start(group):
+        owner = w.write_open(base, sch, group=group, role="owner", n_writers=2, region=r0)
+        writer = w.write_open(base, sch, group=group, role="contributor", id=1, region=r1)
+        w.write_record(owner, 0.0, arrays(sch, 0, r0))
+        w.write_record(writer, 0.0, arrays(sch, 0, r1, True))
+        return owner, w.write_flush(owner), w.write_flush(writer)
+
+    owner, t0, t1 = start("components/ocean")
+    _, _, other = start("components/air")
+    with pytest.raises(CommitError, match="does not match this stream"):
+        w.write_commit(owner, [t0, other.to_json()])
+    assert read_output_manifest(f"{base}/components/ocean")["n_records"] == 0
+    assert w.write_commit(owner, [t0, t1.to_json()])["n_records"] == 1
 
 
 def test_misaligned_region_raises_before_any_io(tmp_path):

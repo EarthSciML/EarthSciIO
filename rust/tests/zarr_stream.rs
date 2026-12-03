@@ -310,10 +310,93 @@ fn independent_streams_in_nested_groups() {
         TypedVec::F64(field(2, 0..NLAT, 0..NLON))
     );
     assert!(read_output_manifest(root.as_ref()).is_err());
+    assert!(ZarrGroupStore::create(root.clone(), air_path).is_err());
+    let mut bad = schema(TimeMode::Append);
+    bad.vars[0].name = "ocean/temperature".into();
+    assert!(ZarrStreamWriter::create(
+        ZarrGroupStore::create(root.clone(), "components").unwrap(),
+        "components",
+        bad,
+        Role::Single,
+        Region::whole(),
+    )
+    .is_err());
     let parent = Group::open(root.clone(), "/components").unwrap();
     assert_eq!(parent.attributes()["title"], "grids");
     assert_eq!(parent.child_group_paths().unwrap().len(), 2);
     assert!(ZarrGroupStore::create(root, "components/ocean/time/nested").is_err());
+}
+
+#[test]
+fn commits_reject_tokens_from_sibling_groups() {
+    let root = Arc::new(MemoryStore::new());
+    let r0 = Region::new([("lat", 0..2)]);
+    let r1 = Region::new([("lat", 2..NLAT)]);
+    let start = |group| {
+        let store = ZarrGroupStore::create(root.clone(), group).unwrap();
+        let mut owner = ZarrStreamWriter::create(
+            store.clone(),
+            group,
+            schema(TimeMode::Append),
+            Role::Owner { n_writers: 2 },
+            r0.clone(),
+        )
+        .unwrap();
+        let mut writer = ZarrStreamWriter::join(
+            store.clone(),
+            group,
+            Role::Contributor { id: 1 },
+            r1.clone(),
+        )
+        .unwrap();
+        owner
+            .write_record(0.0, &arrays(&rec(0, &r0), true))
+            .unwrap();
+        writer
+            .write_record(0.0, &arrays(&rec(0, &r1), false))
+            .unwrap();
+        (
+            store,
+            owner.flush().unwrap(),
+            writer.flush().unwrap(),
+            owner,
+        )
+    };
+    let (store, t0, t1, mut owner) = start("components/ocean");
+    let (_, _, other, _) = start("components/air");
+    assert!(matches!(
+        owner.commit(&[t0.clone(), other]),
+        Err(Error::Commit { .. })
+    ));
+    assert_eq!(
+        read_output_manifest(store.as_ref()).unwrap()["n_records"],
+        0
+    );
+    owner.commit(&[t0, t1]).unwrap();
+    assert_eq!(
+        read_output_manifest(store.as_ref()).unwrap()["n_records"],
+        1
+    );
+}
+
+#[test]
+fn filesystem_group_parents_are_published_once() {
+    use std::sync::Barrier;
+    use zarrs::filesystem::FilesystemStore;
+
+    let base = tempfile::tempdir().unwrap();
+    let ready = Barrier::new(2);
+    std::thread::scope(|threads| {
+        for group in ["components/air", "components/ocean"] {
+            let root = Arc::new(FilesystemStore::new(base.path()).unwrap());
+            let ready = &ready;
+            threads.spawn(move || {
+                ready.wait();
+                ZarrGroupStore::create(root.clone(), group).unwrap();
+                Group::open(root, "/components").unwrap();
+            });
+        }
+    });
 }
 
 #[test]

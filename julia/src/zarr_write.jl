@@ -234,15 +234,19 @@ function _output_base(u::AbstractString)
     return String(u)
 end
 
+function _valid_output_name(name::AbstractString)
+    return !isempty(name) && !all(==('.'), name) && !startswith(name, "__") &&
+        !occursin(r"[/\\\x00]", name) &&
+        name ∉ (
+        "zarr.json", ".zgroup", ".zarray", ".zattrs", ".zmetadata",
+        "output_manifest.json", "tmp", "locks", "blobs",
+    )
+end
+
 function _output_group_parts(group::AbstractString)
     parts = split(group, '/')
-    for part in parts
-        if isempty(part) || all(==('.'), part) || startswith(part, "__") ||
-                occursin(r"[\\\x00]", part) ||
-                part in ("zarr.json", "output_manifest.json", "tmp", "locks", "blobs")
-            throw(ArgumentError("invalid Zarr output group path $(repr(group))"))
-        end
-    end
+    all(_valid_output_name, parts) ||
+        throw(ArgumentError("invalid Zarr output group path $(repr(group))"))
     return parts
 end
 
@@ -346,8 +350,8 @@ function _check_output_node(base::AbstractString, node_type::String)
 end
 
 # Metadata writes of a `:single` writer run under the per-object advisory lock
-# (the v1 behaviour); a multi-writer store takes none — its owner is the only
-# metadata writer (spec/writer.md §9).
+# (the v1 behaviour). In a multi-writer stream the owner writes its array
+# metadata and manifest. Groups can also be shared parents and have their own lock.
 _maybe_locked(f, lock::Bool, base, name) = lock ? with_output_lock(f, base, name) : f()
 
 _write_json(base, relpath, d) =

@@ -40,7 +40,7 @@ use sha2::{Digest, Sha256};
 use zarrs::array::{Array, ArrayMetadata, ArraySubset};
 use zarrs::storage::{Bytes, ReadableStorageTraits, ReadableWritableStorageTraits, StoreKey};
 
-use super::zarr_group::check_group;
+use super::zarr_group::{check_node, valid_output_name};
 use super::zarr_write::{err, profile, set_json, sharding_codec, CodecProfile, WriteCoord};
 use crate::error::{Error, Result};
 
@@ -50,7 +50,7 @@ pub const OUTPUT_MANIFEST_V1: &str = "earthsciio/output-manifest/v1";
 pub const OUTPUT_MANIFEST_V2: &str = "earthsciio/output-manifest/v2";
 /// The commit-token wire label.
 pub const COMMIT_TOKEN_SCHEMA: &str = "earthsciio/commit-token/v1";
-const MANIFEST_KEY: &str = "output_manifest.json";
+pub(super) const MANIFEST_KEY: &str = "output_manifest.json";
 
 // --- element types -----------------------------------------------------------
 
@@ -432,7 +432,7 @@ pub struct CommitToken {
     pub writer: usize,
     /// The writer's region, `dim → [start, stop]`.
     pub region: BTreeMap<String, [usize; 2]>,
-    /// The schema fingerprint.
+    /// The schema fingerprint scoped to the stream ID when present.
     pub fingerprint: String,
     /// Records written since the previous token, ascending.
     pub records: Vec<TokenRecord>,
@@ -594,7 +594,11 @@ pub fn schema_fingerprint(schema: &StreamSchema) -> String {
     f.insert("vars".into(), var_triples(&schema.vars));
     let mut s = String::new();
     canonical_json(&Value::Object(f), &mut s);
-    let digest = Sha256::digest(s.as_bytes());
+    fingerprint(&s)
+}
+
+fn fingerprint(data: &str) -> String {
+    let digest = Sha256::digest(data.as_bytes());
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
     format!("sha256:{hex}")
 }
@@ -1025,6 +1029,14 @@ fn validate_schema(schema: &mut StreamSchema) -> Result<()> {
             )));
         }
     }
+    for name in std::iter::once(&td)
+        .chain(schema.coords.iter().map(|c| &c.name))
+        .chain(schema.vars.iter().chain(&schema.statics).map(|v| &v.name))
+    {
+        if !valid_output_name(name) {
+            return Err(err(format!("invalid Zarr output array name {name:?}")));
+        }
+    }
     let known: BTreeSet<&str> = schema.dims.iter().map(|(d, _)| d.as_str()).collect();
     let mut names = BTreeSet::new();
     for v in schema.vars.iter().chain(&schema.statics) {
@@ -1131,6 +1143,7 @@ struct BlobRec {
 /// view (refreshed from the manifest when it matters) on a contributor.
 #[derive(Debug, Clone, Default)]
 struct CommitState {
+    stream_id: Option<String>,
     commit_seq: u64,
     n_committed: u64,
     time_shards: Vec<TimeShardRec>,
@@ -1279,6 +1292,7 @@ fn from_manifest(m: &Value) -> Result<(StreamSchema, Version, CommitState)> {
     };
     let mut time_mode = TimeMode::Append;
     if version == Version::V2 {
+        state.stream_id = m.get("stream_id").map(|v| s(v, "stream_id")).transpose()?;
         state.commit_seq = u(&m["commit_seq"], "commit_seq")?;
         if m["time_mode"]["kind"] == "indexed" {
             let entries = m["records"]["entries"]
@@ -1514,7 +1528,10 @@ where
         } else {
             Version::V2
         };
-        let mut state = CommitState::default();
+        let mut state = CommitState {
+            stream_id: (version == Version::V2).then(|| uuid::Uuid::new_v4().to_string()),
+            ..CommitState::default()
+        };
         if let TimeMode::Indexed { times, .. } = &schema.time_mode {
             state.entries = times
                 .iter()
@@ -1541,7 +1558,7 @@ where
     fn write_layout(&mut self) -> Result<()> {
         let schema = self.geo.schema.clone();
         let codec = self.geo.codec;
-        check_group(self.store.as_ref(), "")?;
+        check_node(self.store.as_ref(), "", "group")?;
         let names = schema.coords.iter().map(|c| &c.name).chain(
             schema
                 .vars
@@ -1550,11 +1567,19 @@ where
                 .map(|var| &var.name),
         );
         for name in names {
-            if get_json(self.store.as_ref(), &format!("{name}/zarr.json"))?
-                .is_some_and(|meta| meta["node_type"] != "array")
-            {
-                return Err(err(format!("Zarr output at '{name}' must be a v3 array")));
-            }
+            check_node(self.store.as_ref(), &format!("{name}/"), "array")?;
+        }
+        // Retire any old manifest before changing the arrays it describes.
+        let manifest = StoreKey::new(MANIFEST_KEY).map_err(|e| err(e.to_string()))?;
+        if self
+            .store
+            .get(&manifest)
+            .map_err(|e| err(format!("read {manifest}: {e}")))?
+            .is_some()
+        {
+            self.store
+                .erase(&manifest)
+                .map_err(|e| err(format!("erase {manifest}: {e}")))?;
         }
         let group = json!({
             "zarr_format": 3,
@@ -2206,6 +2231,13 @@ where
         Ok(())
     }
 
+    fn token_fingerprint(&self) -> String {
+        match &self.state.stream_id {
+            Some(id) => fingerprint(&format!("{}\n{id}", self.fingerprint)),
+            None => self.fingerprint.clone(),
+        }
+    }
+
     fn take_token(&mut self) -> CommitToken {
         let p = std::mem::take(&mut self.pending);
         self.tokened_records.extend(p.records.keys().copied());
@@ -2227,7 +2259,7 @@ where
             schema: COMMIT_TOKEN_SCHEMA.to_string(),
             writer: self.role.id(),
             region: wire_region(&self.geo.region),
-            fingerprint: self.fingerprint.clone(),
+            fingerprint: self.token_fingerprint(),
             records: p
                 .records
                 .into_iter()
@@ -2293,11 +2325,12 @@ where
             return Err(format!("no token from writer {missing}"));
         }
         let toks: Vec<&CommitToken> = by_id.values().copied().collect();
+        let fingerprint = self.token_fingerprint();
         for t in &toks {
-            if t.fingerprint != self.fingerprint {
+            if t.fingerprint != fingerprint {
                 return Err(format!(
-                    "writer {} has schema fingerprint {} != the owner's {}",
-                    t.writer, t.fingerprint, self.fingerprint
+                    "writer {}: commit token fingerprint does not match this stream",
+                    t.writer
                 ));
             }
         }
@@ -2687,6 +2720,9 @@ where
             return m;
         }
         m["schema_fingerprint"] = json!(self.fingerprint);
+        if let Some(id) = &self.state.stream_id {
+            m["stream_id"] = json!(id);
+        }
         m["time_mode"] = match indexed {
             None => json!({"kind": "append"}),
             Some(n) => json!({"kind": "indexed", "n_records": n}),
