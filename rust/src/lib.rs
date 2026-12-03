@@ -144,7 +144,7 @@ pub use error::{Error, Result};
 pub use format::{
     read_blob, read_output_manifest, read_record, read_static, schema_fingerprint, BlobScope,
     CommitReceipt, CommitToken, RecordArrays, Region, Role, StreamDType, StreamSchema, StreamVar,
-    TimeMode, TypedArray, TypedVec, ZarrStreamWriter,
+    TimeMode, TypedArray, TypedVec, ZarrGroupStore, ZarrStreamWriter,
 };
 #[cfg(all(target_arch = "wasm32", feature = "opfs"))]
 pub use format::{read_zarr_opfs_array, write_zarr_opfs, OpfsStore};

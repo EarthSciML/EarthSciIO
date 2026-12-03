@@ -10,9 +10,10 @@ use std::sync::Arc;
 use earthsciio::{
     read_blob, read_output_manifest, read_record, read_static, BlobScope, CommitToken, Error,
     RecordArrays, Region, Role, StreamDType, StreamSchema, StreamVar, TimeMode, TypedVec,
-    WriteCoord, ZarrStreamWriter,
+    WriteCoord, ZarrGroupStore, ZarrStreamWriter,
 };
 use serde_json::Map;
+use zarrs::group::Group;
 use zarrs::storage::store::MemoryStore;
 use zarrs::storage::{ListableStorageTraits, ReadableStorageTraits};
 
@@ -136,7 +137,12 @@ fn shared_objects(store: &MemoryStore) -> BTreeMap<String, Vec<u8>> {
         .list()
         .unwrap()
         .into_iter()
-        .filter(|k| k.as_str().ends_with("zarr.json") || k.as_str() == "output_manifest.json")
+        .filter(|k| {
+            matches!(
+                k.as_str().rsplit('/').next(),
+                Some("zarr.json" | "output_manifest.json")
+            )
+        })
         .map(|k| {
             (
                 k.as_str().to_string(),
@@ -168,8 +174,9 @@ fn region_tiling_equals_a_single_writer_and_contributors_write_no_metadata() {
     let m = w.close(&[]).unwrap().unwrap();
     assert_eq!(m["schema"], "earthsciio/output-manifest/v1");
 
-    let tiled = Arc::new(MemoryStore::new());
-    let mut ws: Vec<ZarrStreamWriter<MemoryStore>> = Vec::new();
+    let root = Arc::new(MemoryStore::new());
+    let tiled = ZarrGroupStore::create(root.clone(), "components/tiled").unwrap();
+    let mut ws = Vec::new();
     for (role, region) in quad() {
         ws.push(match role {
             Role::Owner { .. } => ZarrStreamWriter::create(
@@ -180,10 +187,16 @@ fn region_tiling_equals_a_single_writer_and_contributors_write_no_metadata() {
                 region,
             )
             .unwrap(),
-            _ => ZarrStreamWriter::join(tiled.clone(), "mem://tiled", role, region).unwrap(),
+            _ => ZarrStreamWriter::join(
+                ZarrGroupStore::open(root.clone(), "components/tiled").unwrap(),
+                "mem://tiled",
+                role,
+                region,
+            )
+            .unwrap(),
         });
     }
-    let before = shared_objects(&tiled);
+    let before = shared_objects(&root);
     let mut toks = Vec::new();
     for r in 0..3 {
         for (k, w) in ws.iter_mut().enumerate() {
@@ -196,7 +209,7 @@ fn region_tiling_equals_a_single_writer_and_contributors_write_no_metadata() {
         toks.push(CommitToken::from_json(&w.flush().unwrap().to_json()).unwrap());
     }
     // Contributors have flushed: no shared object changed.
-    assert_eq!(before, shared_objects(&tiled));
+    assert_eq!(before, shared_objects(&root));
     let mut all = vec![ws[0].flush().unwrap()];
     all.extend(toks);
     let receipt = ws[0].commit(&all).unwrap();
@@ -239,6 +252,151 @@ fn region_tiling_equals_a_single_writer_and_contributors_write_no_metadata() {
     )
     .unwrap();
     assert_eq!(sub, TypedVec::F64(field(4, 2..4, 0..NLON)));
+}
+
+#[test]
+fn independent_streams_in_nested_groups() {
+    let root = Arc::new(MemoryStore::new());
+    let air_path = "components/atmosphere";
+    let ocean_path = "components/ocean";
+    let air = ZarrGroupStore::create(root.clone(), air_path).unwrap();
+    assert!(ZarrGroupStore::open(root.clone(), "../stray").is_err());
+    let mut parent = Group::open(root.clone(), "/components").unwrap();
+    parent
+        .attributes_mut()
+        .insert("title".into(), "grids".into());
+    parent.store_metadata().unwrap();
+
+    let ocean = ZarrGroupStore::create(root.clone(), ocean_path).unwrap();
+    for (store, name, t, r) in [
+        (air.clone(), air_path, 10.0, 0),
+        (ocean.clone(), ocean_path, 60.0, 2),
+    ] {
+        let mut w = ZarrStreamWriter::create(
+            store,
+            name,
+            schema(TimeMode::Append),
+            Role::Single,
+            Region::whole(),
+        )
+        .unwrap();
+        w.write_record(t, &arrays(&rec(r, &Region::whole()), true))
+            .unwrap();
+        w.close(&[]).unwrap();
+    }
+
+    let mut w = ZarrStreamWriter::resume(
+        ZarrGroupStore::open(root.clone(), air_path).unwrap(),
+        air_path,
+        Role::Single,
+        Region::whole(),
+        None,
+    )
+    .unwrap();
+    w.write_record(20.0, &arrays(&rec(1, &Region::whole()), true))
+        .unwrap();
+    w.close(&[]).unwrap();
+    assert_eq!(read_output_manifest(air.as_ref()).unwrap()["n_records"], 2);
+    assert_eq!(
+        read_output_manifest(ocean.as_ref()).unwrap()["last_t"],
+        60.0
+    );
+    assert_eq!(
+        read_record(air, "temperature", 1, &Region::whole()).unwrap(),
+        TypedVec::F64(field(1, 0..NLAT, 0..NLON))
+    );
+    assert_eq!(
+        read_record(ocean, "temperature", 0, &Region::whole()).unwrap(),
+        TypedVec::F64(field(2, 0..NLAT, 0..NLON))
+    );
+    assert!(read_output_manifest(root.as_ref()).is_err());
+    assert!(ZarrGroupStore::create(root.clone(), air_path).is_err());
+    let mut bad = schema(TimeMode::Append);
+    bad.vars[0].name = "ocean/temperature".into();
+    assert!(ZarrStreamWriter::create(
+        ZarrGroupStore::create(root.clone(), "components").unwrap(),
+        "components",
+        bad,
+        Role::Single,
+        Region::whole(),
+    )
+    .is_err());
+    let parent = Group::open(root.clone(), "/components").unwrap();
+    assert_eq!(parent.attributes()["title"], "grids");
+    assert_eq!(parent.child_group_paths().unwrap().len(), 2);
+    assert!(ZarrGroupStore::create(root, "components/ocean/time/nested").is_err());
+}
+
+#[test]
+fn commits_reject_tokens_from_sibling_groups() {
+    let root = Arc::new(MemoryStore::new());
+    let r0 = Region::new([("lat", 0..2)]);
+    let r1 = Region::new([("lat", 2..NLAT)]);
+    let start = |group| {
+        let store = ZarrGroupStore::create(root.clone(), group).unwrap();
+        let mut owner = ZarrStreamWriter::create(
+            store.clone(),
+            group,
+            schema(TimeMode::Append),
+            Role::Owner { n_writers: 2 },
+            r0.clone(),
+        )
+        .unwrap();
+        let mut writer = ZarrStreamWriter::join(
+            store.clone(),
+            group,
+            Role::Contributor { id: 1 },
+            r1.clone(),
+        )
+        .unwrap();
+        owner
+            .write_record(0.0, &arrays(&rec(0, &r0), true))
+            .unwrap();
+        writer
+            .write_record(0.0, &arrays(&rec(0, &r1), false))
+            .unwrap();
+        (
+            store,
+            owner.flush().unwrap(),
+            writer.flush().unwrap(),
+            owner,
+        )
+    };
+    let (store, t0, t1, mut owner) = start("components/ocean");
+    let (_, _, other, _) = start("components/air");
+    assert!(matches!(
+        owner.commit(&[t0.clone(), other]),
+        Err(Error::Commit { .. })
+    ));
+    assert_eq!(
+        read_output_manifest(store.as_ref()).unwrap()["n_records"],
+        0
+    );
+    owner.commit(&[t0, t1]).unwrap();
+    assert_eq!(
+        read_output_manifest(store.as_ref()).unwrap()["n_records"],
+        1
+    );
+}
+
+#[test]
+fn filesystem_group_parents_are_published_once() {
+    use std::sync::Barrier;
+    use zarrs::filesystem::FilesystemStore;
+
+    let base = tempfile::tempdir().unwrap();
+    let ready = Barrier::new(2);
+    std::thread::scope(|threads| {
+        for group in ["components/air", "components/ocean"] {
+            let root = Arc::new(FilesystemStore::new(base.path()).unwrap());
+            let ready = &ready;
+            threads.spawn(move || {
+                ready.wait();
+                ZarrGroupStore::create(root.clone(), group).unwrap();
+                Group::open(root, "/components").unwrap();
+            });
+        }
+    });
 }
 
 #[test]

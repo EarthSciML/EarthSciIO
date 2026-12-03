@@ -40,6 +40,15 @@ codec change: the on-disk layout of every array is the v1 layout.
 - Profiles: `diagnostic` (Blosc zstd 5 + shuffle), `checkpoint` (Blosc zstd 7 +
   shuffle), `wasm` (plain v3 zstd 5). All are lossless.
 
+Coupled runs can open a stream per grid within one hierarchy. Use distinct
+relative group paths such as `components/atmosphere` and `components/ocean`.
+Each group keeps its own schema, time coordinate and output manifest. Group
+creation installs any missing Zarr v3 ancestor metadata and preserves the
+attributes of existing parents. Writers for one group use the same group path.
+Create a stream in a fresh group, and resume it once it has a manifest. Array
+names are single Zarr node names within the stream's group. An array name
+cannot point into another group or use a reserved writer path.
+
 ## 2. dtypes
 
 `float64`, `float32`, `int32`, `int64`, `uint8` MUST be supported for streaming
@@ -181,6 +190,10 @@ ascending, each with its `t`. `statics` and `blobs` likewise (statics sorted by
 name, blobs by `(scope, record, key)`). `objects` lists the store keys PUT (or,
 for an all-fill shard, erased) since the last token, sorted; it is advisory.
 `t` round-trips through JSON exactly (shortest round-trip float formatting).
+For a manifest with a `stream_id`, `fingerprint` is `sha256:` followed by
+the lowercase SHA-256 hex digest of the UTF-8 schema fingerprint, a newline,
+and the stream ID. For manifests without a stream ID, it is the schema
+fingerprint itself. The token shape is the same in both cases.
 
 ### 5.3 What `commit` verifies
 
@@ -189,7 +202,7 @@ All of the following, before writing anything. On any failure it raises
 nothing, and the committed state is unchanged.
 
 1. Exactly one token per writer id `0 .. n_writers-1`.
-2. Every token's fingerprint equals the owner's.
+2. Every token's fingerprint matches the owner's stream and schema.
 3. Every token names the same set of region dims; each region is aligned; the
    regions are pairwise disjoint (else *overlap* between writers `a` and `b`)
    and their volumes over the region dims sum to the full extent (else *gap*).
@@ -314,6 +327,7 @@ Readers MUST pin the label exactly.
 | `last_t` | the largest committed `t`, or `null` |
 | `n_records` | `shape[time]` (as `dims`) |
 | `schema_fingerprint` | §3.1 |
+| `stream_id` | A UUID assigned on create and retained on join and resume. Older v2 manifests may omit it. |
 | `time_mode` | `{"kind": "append"}` or `{"kind": "indexed", "n_records": N}` |
 | `writers` | `[{id, region}]`, ordered by id, as of the last commit (at `create`: the owner only) |
 | `records` | `{"committed": [[start, stop), …]}` — sorted disjoint half-open ranges of committed indices. In `indexed` mode also `"entries": [{index, t, committed, generation}]`, one per index `0..N-1`. |
@@ -363,10 +377,17 @@ On `wasm32` only `Role::Single` is accepted. `write_zarr_v3` and
 `write_all_to_store` are `create(Single)` → one `write_record` per time step →
 `close`.
 
+Use `ZarrGroupStore::create(store.clone(), "components/ocean")` to prepare a
+group and pass the returned store to `ZarrStreamWriter::create`. Use the view
+returned by `ZarrGroupStore::open` for `join`, `resume` and committed read-back.
+Use the subgroup's URL as `base_url` when opening its writer. Filesystem
+parent creation is safe across processes. Backends that share parent creation
+across processes can supply a conditional put with `ZarrGroupStore::create_with`.
+
 ### Julia
 
 `write_open!(w, store, base_url, schema; role = :single, n_writers = 1, id = 0,
-region = nothing)` (roles `:single`, `:owner`, `:contributor`; a contributor's
+region = nothing, group = nothing)` (roles `:single`, `:owner`, `:contributor`; a contributor's
 open reads the manifest and checks `schema`'s fingerprint); `write_record!(w, h,
 t, arrays; region = nothing)` (a non-`nothing` `region` must equal the bound
 region, and the call returns the record index); `write_record_at!`,
@@ -376,21 +397,32 @@ region, and the call returns the record index); `write_record_at!`,
 `read_static`, `read_blob`, `read_output_manifest`. `OutputSchema` gains
 `statics`, `time_mode` (`:append` or `IndexedTime(times)`) and `UInt8`.
 Regions use the wire form `"lat" => (0, 48)`, 0-based half-open. Single-writer
-v1 behaviour and its locks are unchanged; multi-writer stores take no metadata
-locks (the owner is the only metadata writer).
+Group metadata creation uses a lock when a group can also be a parent.
+The owner writes the array metadata and manifest for a multi-writer stream.
+
+Use the same `base_url` and a distinct `group` for each grid on a local or
+parallel filesystem. Pass the same `group` to contributor opens and
+`write_resume`. To read one stream with `ZarrReader` or the manifest and
+read-back functions, pass the path or URL of the group. `group = nothing`
+selects the root.
 
 ### Python
 
 `ZarrWriter.write_open(base_url, schema, role="single", n_writers=1, id=0,
-region=None)`; `write_record(h, t, arrays, region=None)` → index;
+region=None, *, group=None)`; `write_record(h, t, arrays, region=None)` → index;
 `write_record_at`, `write_static`, `write_blob`, `write_flush(h) ->
 CommitToken`, `write_commit(h, tokens)`, `write_invalidate`,
 `write_invalidate_statics`, `write_resume(base_url, role=…, n_writers=…, id=…,
-region=…, at=None)`, `write_close(h, tokens=())`; module functions
+region=…, at=None, group=None)`, `write_close(h, tokens=())`; module functions
 `read_output_manifest`, `read_record`, `read_static`, `read_blob`. Regions are
 `{"lat": (0, 48)}`. `OutputSchema` gains `statics`, `time_mode`
 (`"append"` or `IndexedTime(times)`) and `uint8`. Errors:
 `earthsciio.errors.RegionNotShardAligned`, `earthsciio.errors.CommitError`.
+
+Use `group` with the shared `base_url` to create, join or resume a grid's
+stream. Pass the subgroup's path or URL to `ZarrReader` or the read-back
+functions. `group=None` opens the root for a standalone stream. If the root
+contains subgroups, select a group explicitly.
 
 ## 10. Conformance (`conformance/write_spec_v2.json`)
 

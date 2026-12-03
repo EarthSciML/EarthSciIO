@@ -94,11 +94,11 @@ const QUAD = [
 # the two-writer split used below
 const LA, LB = Dict("lat" => (0, 2)), Dict("lat" => (2, 6))
 
-function _open_quad(store, schema)
+function _open_quad(store, schema; group = nothing)
     return [
         write_open!(
             ZW, nothing, store, schema; role = role, n_writers = 4, id = id,
-            region = rg
+            region = rg, group = group
         ) for (role, id, rg) in QUAD
     ]
 end
@@ -155,7 +155,7 @@ end
     @test m1 isa OutputManifest && m1.n_records == 5
 
     quad = joinpath(dir, "quad")
-    hs = _open_quad(quad, s)
+    hs = _open_quad(dir, s; group = "quad")
     for r in 0:2
         _quad_rec!(hs, r)
     end
@@ -306,6 +306,29 @@ end
     )
     @test_throws CommitError write_commit!(ZW, w0, [t0, bad])
     @test read_output_manifest(store)["commit_seq"] == 0
+end
+
+@testset "zarr stream: commits reject tokens from sibling groups" begin
+    mktempdir() do base
+        s = _sschema()
+        function start(group)
+            owner = write_open!(
+                ZW, nothing, base, s; group, role = :owner, n_writers = 2, region = LA
+            )
+            writer = write_open!(
+                ZW, nothing, base, s; group, role = :contributor, id = 1, region = LB
+            )
+            write_record!(ZW, owner, 0.0, _sarrays(0, LA))
+            write_record!(ZW, writer, 0.0, _sarrays(0, LB; contributor = true))
+            return owner, write_flush!(ZW, owner), write_flush!(ZW, writer)
+        end
+        ocean_owner, t0, t1 = start("components/ocean")
+        _, _, other = start("components/air")
+        @test_throws CommitError write_commit!(ZW, ocean_owner, [t0, other])
+        @test read_output_manifest(joinpath(base, "components", "ocean"))["n_records"] == 0
+        @test write_commit!(ZW, ocean_owner, [t0, t1])["n_records"] == 1
+        @test read_output_manifest(joinpath(base, "components", "air"))["n_records"] == 0
+    end
 end
 
 @testset "zarr stream: indexed records in reverse equal forward append" begin

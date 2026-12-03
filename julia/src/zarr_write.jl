@@ -234,6 +234,22 @@ function _output_base(u::AbstractString)
     return String(u)
 end
 
+function _valid_output_name(name::AbstractString)
+    return !isempty(name) && !all(==('.'), name) && !startswith(name, "__") &&
+        !occursin(r"[/\\\x00]", name) &&
+        name ∉ (
+        "zarr.json", ".zgroup", ".zarray", ".zattrs", ".zmetadata",
+        "output_manifest.json", "tmp", "locks", "blobs",
+    )
+end
+
+function _output_group_parts(group::AbstractString)
+    parts = split(group, '/')
+    all(_valid_output_name, parts) ||
+        throw(ArgumentError("invalid Zarr output group path $(repr(group))"))
+    return parts
+end
+
 # --- Zarr v3 metadata dicts -------------------------------------------------
 
 _dims_tuple(shape_dict, dims) = Int[shape_dict[d] for d in dims]
@@ -313,17 +329,54 @@ function _array_meta_dict(
     )
 end
 
-_group_meta_dict(schema::OutputSchema) = Dict{String, Any}(
-    "zarr_format" => 3, "node_type" => "group", "attributes" => schema.attrs
+_group_meta_dict(attrs::AbstractDict) = Dict{String, Any}(
+    "zarr_format" => 3, "node_type" => "group", "attributes" => attrs
 )
+_group_meta_dict(schema::OutputSchema) = _group_meta_dict(schema.attrs)
+
+# Return whether a node exists and fail before replacing a node of another type.
+function _check_output_node(base::AbstractString, node_type::String)
+    path = joinpath(base, "zarr.json")
+    if isfile(path)
+        meta = JSON.parsefile(path)
+        meta isa AbstractDict && get(meta, "zarr_format", nothing) == 3 &&
+            get(meta, "node_type", nothing) == node_type ||
+            throw(ArgumentError("Zarr output at $base must be a v3 $node_type"))
+        return true
+    end
+    any(name -> ispath(joinpath(base, name)), (".zgroup", ".zarray")) &&
+        throw(ArgumentError("Zarr output at $base must be a v3 $node_type"))
+    return false
+end
 
 # Metadata writes of a `:single` writer run under the per-object advisory lock
-# (the v1 behaviour); a multi-writer store takes none — its owner is the only
-# metadata writer (spec/writer.md §9).
+# (the v1 behaviour). In a multi-writer stream the owner writes its array
+# metadata and manifest. Groups can also be shared parents and have their own lock.
 _maybe_locked(f, lock::Bool, base, name) = lock ? with_output_lock(f, base, name) : f()
 
 _write_json(base, relpath, d) =
     put_object!(base, relpath, Vector{UInt8}(codeunits(JSON.json(d; pretty = true))))
+
+function _output_group_base(base_url::AbstractString, group; create_parents::Bool = false)
+    base = _output_base(base_url)
+    group === nothing && return base
+    parts = _output_group_parts(group)
+    create_parents || return joinpath(base, parts...)
+
+    for part in parts
+        # Several grids can open in parallel. Preserve attributes on any
+        # existing parent and serialize creation of missing parent metadata.
+        if !_check_output_node(base, "group")
+            with_output_lock(base, "__group__") do
+                if !_check_output_node(base, "group")
+                    _write_json(base, "zarr.json", _group_meta_dict(Dict{String, Any}()))
+                end
+            end
+        end
+        base = joinpath(base, part)
+    end
+    return base
+end
 
 # --- inner-chunk encode + shard assembly ------------------------------------
 

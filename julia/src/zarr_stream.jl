@@ -299,6 +299,7 @@ mutable struct ZarrWriteHandle
     hi::Dict{String, Int}               # non-time dim => region stop (exclusive)
     version::Int                       # manifest version (1 or 2), fixed for life
     fingerprint::String
+    stream_id::Union{Nothing, String}
     created_at::String
     # committed state: authoritative for :single/:owner; a contributor's VIEW is
     # the manifest it read plus what it has tokened since (spec §6.2)
@@ -353,7 +354,7 @@ end
 
 function _new_handle(
         base, s::OutputSchema, role::Symbol, n::Int, id::Int, r::_Region,
-        version::Int, created_at::AbstractString
+        version::Int, created_at::AbstractString, stream_id::Union{Nothing, String}
     )
     rd = Dict(r)
     lo, hi = Dict{String, Int}(), Dict{String, Int}()
@@ -364,7 +365,7 @@ function _new_handle(
     N = s.time_mode isa IndexedTime ? length(s.time_mode.times) : 0
     return ZarrWriteHandle(
         base, s, _profile(s.profile), role, n, id, r, lo, hi, version,
-        schema_fingerprint(s), String(created_at),
+        schema_fingerprint(s), stream_id, String(created_at),
         Float64[], fill(false, N), zeros(Int, N),
         Dict{String, Bool}(nm => false for (nm, _) in s.statics),
         Dict{String, Int}(nm => 0 for (nm, _) in s.statics),
@@ -372,6 +373,11 @@ function _new_handle(
         0, nothing, Dict{Int, _ShardBuf}(), Dict{Int, Float64}(), Dict{Int, Float64}(),
         Set{String}(), Set{Tuple{String, Int, String}}(), Set{String}(), false
     )
+end
+
+function _token_fingerprint(h::ZarrWriteHandle)
+    h.stream_id === nothing && return h.fingerprint
+    return "sha256:" * bytes2hex(sha256(h.fingerprint * "\n" * h.stream_id))
 end
 
 function _check_schema(s::OutputSchema)
@@ -389,6 +395,9 @@ function _check_schema(s::OutputSchema)
         )
     end
     _profile(s.profile)
+    for name in Iterators.flatten(((s.time_dim,), first.(s.coords), first.(s.vars), first.(s.statics)))
+        _valid_output_name(name) || throw(ArgumentError("invalid Zarr output array name $(repr(name))"))
+    end
     for (nm, ov) in s.vars
         s.time_dim in ov.dims ||
             error("streaming var '$nm' must include the time dim '$(s.time_dim)'")
@@ -685,7 +694,14 @@ _ntime_shape(h::ZarrWriteHandle) = _indexed(h) ? _ntime(h) : length(h.committed_
 # indexed mode), and every variable's and static's `zarr.json`.
 function _create_metadata!(h::ZarrWriteHandle)
     s, base, lk = h.schema, h.base, _locked(h)
-    _maybe_locked(lk, base, "__group__") do
+    _check_output_node(base, "group")
+    _check_output_node(joinpath(base, s.time_dim), "array")
+    for (name, _) in Iterators.flatten((s.coords, s.vars, s.statics))
+        _check_output_node(joinpath(base, name), "array")
+    end
+    # Retire any old standalone manifest before its arrays are changed.
+    rm(joinpath(base, "output_manifest.json"); force = true)
+    with_output_lock(base, "__group__") do
         _write_json(base, "zarr.json", _group_meta_dict(s))
     end
     for (nm, (vals, attrs)) in s.coords
@@ -835,7 +851,7 @@ function _manifest_obj(h::ZarrWriteHandle)
                 for i in 1:_ntime(h)
         ]
     end
-    return Dict{String, Any}(
+    manifest = Dict{String, Any}(
         "schema" => OUTPUT_MANIFEST_SCHEMA_V2,
         "base_url" => h.base,
         "format" => "zarr",
@@ -893,6 +909,8 @@ function _manifest_obj(h::ZarrWriteHandle)
         ],
         "commit_seq" => h.commit_seq,
     )
+    h.stream_id === nothing || (manifest["stream_id"] = h.stream_id)
+    return manifest
 end
 
 # Write the manifest (the commit point) and return it.
@@ -1066,17 +1084,23 @@ end
 function write_open!(
         ::ZarrWriter, store, base_url::AbstractString, schema::OutputSchema;
         role::Symbol = :single, n_writers::Integer = 1, id::Integer = 0,
-        region = nothing
+        region = nothing, group::Union{Nothing, AbstractString} = nothing
     )
     _check_schema(schema)
     r = _check_region(region, schema)                    # before any I/O
     _check_role(role, Int(n_writers), Int(id), r, schema)
-    role === :contributor && return _join(base_url, schema, Int(n_writers), Int(id), r)
+    base = _output_group_base(base_url, group; create_parents = role !== :contributor)
+    role === :contributor && return _join(base, schema, Int(n_writers), Int(id), r)
 
-    base = _output_base(base_url)
+    if group !== nothing && isfile(joinpath(base, "output_manifest.json"))
+        throw(ArgumentError("output stream already exists at $base; use write_resume"))
+    end
     mkpath(base)
     v1 = role === :single && schema.time_mode === :append && isempty(schema.statics)
-    h = _new_handle(base, schema, role, Int(n_writers), 0, r, v1 ? 1 : 2, rfc3339_utc())
+    h = _new_handle(
+        base, schema, role, Int(n_writers), 0, r, v1 ? 1 : 2, rfc3339_utc(),
+        v1 ? nothing : string(uuid4())
+    )
     _create_metadata!(h)
     # a v2 store has a manifest (commit_seq 0) from create; a v1 one from its first commit
     v1 || _write_manifest!(h)
@@ -1084,8 +1108,7 @@ function write_open!(
 end
 
 # A contributor opens the store the owner created (spec §5.1 `join`).
-function _join(base_url, schema::Union{OutputSchema, Nothing}, n::Int, id::Int, r::_Region)
-    base = _output_base(base_url)
+function _join(base, schema::Union{OutputSchema, Nothing}, n::Int, id::Int, r::_Region)
     m = read_output_manifest(base)
     m === nothing && error("join: no output manifest at $base (the owner creates the store first)")
     m isa AbstractDict || error(
@@ -1102,7 +1125,10 @@ function _join(base_url, schema::Union{OutputSchema, Nothing}, n::Int, id::Int, 
     )
     s = schema === nothing ? rebuilt : schema
     r = _check_region(r, s)
-    h = _new_handle(base, s, :contributor, max(n, id + 1), id, r, 2, String(m["created_at"]))
+    h = _new_handle(
+        base, s, :contributor, max(n, id + 1), id, r, 2, String(m["created_at"]),
+        get(m, "stream_id", nothing)
+    )
     _load_state!(h, m)
     h.n_written = length(h.committed_t)
     h.last_t = isempty(h.committed_t) ? nothing : h.committed_t[end]
@@ -1114,9 +1140,10 @@ end
 function write_resume(
         ::ZarrWriter, store, base_url::AbstractString;
         role::Symbol = :single, n_writers::Integer = 1, id::Integer = 0,
-        region = nothing, at = nothing, schema = nothing
+        region = nothing, at = nothing, schema = nothing,
+        group::Union{Nothing, AbstractString} = nothing
     )
-    base = _output_base(base_url)
+    base = _output_group_base(base_url, group)
     m = read_output_manifest(base)
     m === nothing && error("resume: no output manifest at $base")
     v1 = m isa OutputManifest
@@ -1134,7 +1161,8 @@ function write_resume(
     role === :contributor && (n = max(n, Int(id) + 1))
     _check_role(role, n, Int(id), r, s)
     created = v1 ? m.created_at : String(m["created_at"])
-    h = _new_handle(base, s, role, n, Int(id), r, v1 ? 1 : 2, created)
+    stream_id = v1 ? nothing : get(m, "stream_id", nothing)
+    h = _new_handle(base, s, role, n, Int(id), r, v1 ? 1 : 2, created, stream_id)
     _load_state!(h, m)
 
     if _indexed(h)
@@ -1284,7 +1312,7 @@ function _take_token!(h::ZarrWriteHandle)
             for (sc, r, k) in sort!(collect(h.pending_blobs))
     ]
     tok = CommitToken(
-        h.id, copy(h.region), h.fingerprint, recs,
+        h.id, copy(h.region), _token_fingerprint(h), recs,
         sort!(collect(h.pending_statics)), blobs, sort!(collect(h.objects))
     )
     merge!(h.tokened, h.pending_records)
@@ -1347,12 +1375,11 @@ function _commit!(h::ZarrWriteHandle, tokens::AbstractVector)
         haskey(byid, i) || throw(CommitError("no token from writer $i"))
     end
     toks = [byid[i] for i in 0:(n - 1)]
-    # 2. one schema
+    # 2. one stream and schema
+    fingerprint = _token_fingerprint(h)
     for t in toks
-        t.fingerprint == h.fingerprint || throw(
-            CommitError(
-                "writer $(t.writer)'s schema fingerprint $(t.fingerprint) differs from the owner's"
-            )
+        t.fingerprint == fingerprint || throw(
+            CommitError("writer $(t.writer)'s commit token fingerprint does not match this stream")
         )
     end
     # 3. the regions tile the store
