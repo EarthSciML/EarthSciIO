@@ -322,11 +322,12 @@ end
             write_record!(ZW, writer, 0.0, _sarrays(0, LB; contributor = true))
             return owner, write_flush!(ZW, owner), write_flush!(ZW, writer)
         end
-        owner, t0, t1 = start("components/ocean")
+        ocean_owner, t0, t1 = start("components/ocean")
         _, _, other = start("components/air")
-        @test_throws CommitError write_commit!(ZW, owner, [t0, other])
+        @test_throws CommitError write_commit!(ZW, ocean_owner, [t0, other])
         @test read_output_manifest(joinpath(base, "components", "ocean"))["n_records"] == 0
-        @test write_commit!(ZW, owner, [t0, t1])["n_records"] == 1
+        @test write_commit!(ZW, ocean_owner, [t0, t1])["n_records"] == 1
+        @test read_output_manifest(joinpath(base, "components", "air"))["n_records"] == 0
     end
 end
 
