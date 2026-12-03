@@ -4,6 +4,30 @@ All three language tracks (Rust `earthsciio` on crates.io, Python `earthsciio`
 on PyPI, Julia `EarthSciIO` in General) ship under one version number. The
 package version is independent of the `.esm` format version.
 
+## v0.5.0
+
+### All tracks
+
+- Coupled simulations can stream multiple grids into one Zarr v3 store
+  (#46). Each group has its own schema, time axis, and output manifest.
+  Python and Julia accept a relative `group` path when opening or resuming
+  a stream. Rust provides `ZarrGroupStore` for creating and opening a
+  group-scoped store. Pass the subgroup path or URL to the read-back APIs.
+- New v2 output manifests include a `stream_id` so a commit rejects tokens
+  from a different stream even when both schemas match. Existing v2
+  manifests without a stream ID can still be resumed.
+- **Migration:** Give each time coordinate, coordinate, variable, and static
+  array a single Zarr node name. Names containing `/` or using reserved
+  writer paths are rejected. Use a fresh subgroup when creating a stream
+  and resume a subgroup that already has a manifest. Python also requires an
+  explicit subgroup selection when the store root contains subgroups.
+
+### Rust
+
+- Updated the Zarr compression stack for Zstandard 1.6 and updated
+  `netcdf-reader` to 0.13 (#45).
+- Updated the Rust lockfile to `rustls` 0.23.46 for upstream security fixes.
+
 ## v0.4.0
 
 Changes since v0.3.0. A minor bump because of the **breaking** change below:
