@@ -327,6 +327,13 @@ pub struct Coord {
     pub calendar: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn is_cf_time_units(units: &str) -> bool {
+    units
+        .split_whitespace()
+        .any(|w| w.eq_ignore_ascii_case("since"))
+}
+
 /// A decoded native dataset: data variables keyed by on-disk name, plus the
 /// native coordinates of the loader's grid.
 #[derive(Debug, Clone, Default)]

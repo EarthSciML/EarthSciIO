@@ -202,7 +202,10 @@ fn temporal(
     let f = period(name, "frequency", f)?;
     let p = period(name, "file_period", p)?;
     let start = instant(name, "start", start_v)?;
-    let mut t = SourceTemporal::new(start, f, p).time_dim(tv.unwrap_or("time"));
+    let mut t = SourceTemporal::new(start, f, p);
+    if let Some(dim) = tv {
+        t = t.time_dim(dim);
+    }
     if let Some(end) = obj.get("end").filter(|v| !absent(Some(v))) {
         t = t.end(instant(name, "end", end)?);
     }

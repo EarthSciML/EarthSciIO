@@ -18,8 +18,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use earthsciio::{
-    write_zarr_v3, ArrayData, Cache, DataSource, NativeField, OutputSchema, Provider, WriteCoord,
-    WriteVar,
+    write_zarr_v3, ArrayData, AxisSelect, Cache, DataSource, NativeField, OutputSchema, Provider,
+    Selection, WriteCoord, WriteVar,
 };
 use serde_json::{Map, Value};
 
@@ -274,6 +274,43 @@ fn fixture_schema(profile: &str) -> (OutputSchema, Vec<f64>, Vec<f64>, Vec<f64>,
         profile: profile.into(),
     };
     (schema, conc, time_vals, x_vals, y_vals)
+}
+
+#[test]
+fn a_static_zarr_selection_keeps_the_selected_axis_of_a_multi_record_store() {
+    let scratch = tempfile::tempdir().unwrap();
+    let store_dir = scratch.path().join("static.zarr");
+    let (mut schema, conc, ..) = fixture_schema("diagnostic");
+    schema.vars.push(WriteVar {
+        name: "surface".into(),
+        dims: vec!["time".into(), "x".into()],
+        attrs: Map::new(),
+        data: vec![1., 2., 3., 4., 5., 6.],
+    });
+    write_zarr_v3(&store_dir, &schema).unwrap();
+    let base_url = format!("file://{}", store_dir.display());
+    let cache = Arc::new(
+        Cache::builder()
+            .data_dir(scratch.path().join("cache"))
+            .build()
+            .unwrap(),
+    );
+    let select = Selection::Orthogonal(vec![AxisSelect::Indices(vec![1]), AxisSelect::All]);
+    for variables in [vec!["surface"], vec!["surface", "conc"]] {
+        let loader = DataSource::new("static", "zarr", &base_url)
+            .variables(variables)
+            .select(select.clone());
+        let mut provider = Provider::new(loader, cache.clone(), None).unwrap();
+        let fields = provider.materialize().unwrap();
+        assert_eq!(fields["surface"].dims, ["time", "x"]);
+        assert_eq!(fields["surface"].shape, [1, 3]);
+        assert_close(&fields["surface"], &[4., 5., 6.], "surface");
+        if let Some(field) = fields.get("conc") {
+            assert_eq!(field.dims, ["time", "y", "x"]);
+            assert_eq!(field.shape, [2, 4, 3]);
+            assert_close(field, &conc, "conc");
+        }
+    }
 }
 
 #[test]

@@ -37,8 +37,8 @@ use netcdf_reader::{NcFile, NcType, NcVariable};
 use crate::error::{Error, Result};
 
 use super::{
-    gather, ArrayData, AxisSelect, Coord, DType, NativeDataset, NativeField, Reader, Records,
-    Selection,
+    gather, is_cf_time_units, ArrayData, AxisSelect, Coord, DType, NativeDataset, NativeField,
+    Reader, Records, Selection,
 };
 
 /// The active `netcdf` reader: pure-Rust NetCDF-3 + NetCDF-4/HDF5 decode.
@@ -133,19 +133,13 @@ type DimSelection = std::collections::HashMap<String, Vec<usize>>;
 /// selection — record selection is the Provider's job — so erring towards "yes"
 /// costs a clear error, never a wrong array.
 fn is_time_dim(vars: &[NcVariable], dim: &str) -> bool {
-    for v in vars {
-        if v.name() == dim {
-            if let Some(units) = att_text(v, "units") {
-                if units
-                    .split_whitespace()
-                    .any(|w| w.eq_ignore_ascii_case("since"))
-                {
-                    return true;
-                }
-            }
-        }
-    }
     dim.eq_ignore_ascii_case("time")
+        || vars.iter().any(|v| {
+            v.name() == dim
+                && att_text(v, "units")
+                    .as_deref()
+                    .is_some_and(is_cf_time_units)
+        })
 }
 
 /// Resolve a `Selection` into `{dimension: ordered 0-based indices}`.
@@ -1578,6 +1572,274 @@ mod tests {
             }
         }
         h
+    }
+
+    /// Exercise the esm-to-Provider path on a local NetCDF file.
+    fn provider_for_cdf1(
+        bytes: &[u8],
+        temporal: serde_json::Value,
+        records_per_sample: u32,
+    ) -> (tempfile::TempDir, crate::Provider) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("input.nc");
+        std::fs::write(&file, bytes).unwrap();
+        let loader = crate::DataSource::from_esm(
+            "WRF",
+            &serde_json::json!({
+                "kind": if temporal.is_null() { "static" } else { "grid" },
+                "source": {"url_template": format!("file://{}", file.display())},
+                "temporal": temporal,
+                "metadata": {"esio_format": "netcdf"}
+            }),
+            &crate::EsmSourceOptions {
+                variables: vec!["U".to_string()],
+                records_per_sample: Some(records_per_sample),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cache = crate::Cache::builder()
+            .data_dir(dir.path().join("cache"))
+            .build()
+            .unwrap();
+        let provider = crate::Provider::new(loader, std::sync::Arc::new(cache), None).unwrap();
+        (dir, provider)
+    }
+
+    fn hourly_temporal() -> serde_json::Value {
+        serde_json::json!({
+            "start": "1970-01-01T00:00:00Z", "frequency": "PT1H",
+            "file_period": "PT3H", "end": "1970-01-01T03:00:00Z"
+        })
+    }
+
+    #[test]
+    fn provider_infers_wrf_time_for_single_records_and_brackets() {
+        let bytes = build_cdf1(
+            &[("Time", 3), ("x", 2)],
+            &[VarSpec {
+                name: "U",
+                dimids: vec![0, 1],
+                attr: None,
+                data: vec![1., 2., 3., 4., 5., 6.],
+            }],
+        );
+        let (_dir, mut single) = provider_for_cdf1(&bytes, hourly_temporal(), 1);
+        assert_eq!(single.materialize().unwrap()["U"].dims, ["x"]);
+        assert!(single.refresh(1800.).unwrap().is_none());
+        let refreshed = single.refresh(5400.).unwrap().unwrap();
+        assert!(matches!(&refreshed["U"].data, ArrayData::F64(v) if v == &[3., 4.]));
+
+        let (_dir, bracket) = provider_for_cdf1(&bytes, hourly_temporal(), 2);
+        let ds = bracket.sample_at(5400.).unwrap();
+        assert_eq!(
+            field_of(&ds, "U"),
+            (
+                vec!["time".into(), "x".into()],
+                vec![2, 2],
+                vec![3., 4., 5., 6.]
+            )
+        );
+        assert_eq!(coord_of(&ds, "time"), [3600., 7200.]);
+        let last = bracket.sample_at(7200.).unwrap();
+        assert_eq!(field_of(&last, "U").2, [5., 6., 5., 6.]);
+        assert_eq!(coord_of(&last, "time"), [7200., 7200.]);
+    }
+
+    #[test]
+    fn provider_uses_the_inferred_cf_axis_for_record_lookup() {
+        let bytes = build_cdf1(
+            &[("forecast", 3), ("x", 2)],
+            &[
+                VarSpec {
+                    name: "forecast",
+                    dimids: vec![0],
+                    attr: Some(("units", "hours since 1970-01-01")),
+                    data: vec![0., 2., 3.],
+                },
+                VarSpec {
+                    name: "U",
+                    dimids: vec![1, 0],
+                    attr: None,
+                    data: vec![1., 2., 3., 11., 12., 13.],
+                },
+            ],
+        );
+        let (_dir, single) = provider_for_cdf1(&bytes, hourly_temporal(), 1);
+        let ds = single.sample_at(7200.).unwrap();
+        assert_eq!(
+            field_of(&ds, "U"),
+            (vec!["x".into()], vec![2], vec![2., 12.])
+        );
+        let (_dir, bracket) = provider_for_cdf1(&bytes, hourly_temporal(), 2);
+        let ds = bracket.sample_at(3600.).unwrap();
+        assert_eq!(field_of(&ds, "U").2, [1., 11., 2., 12.]);
+        assert_eq!(coord_of(&ds, "time"), [3600., 7200.]);
+    }
+
+    #[test]
+    fn provider_ignores_cf_coordinates_outside_the_projection_when_inferring_time() {
+        let bytes = build_cdf1(
+            &[("time", 3), ("x", 2), ("forecast", 2)],
+            &[
+                VarSpec {
+                    name: "U",
+                    dimids: vec![0, 1],
+                    attr: None,
+                    data: vec![1., 2., 3., 4., 5., 6.],
+                },
+                VarSpec {
+                    name: "forecast",
+                    dimids: vec![2],
+                    attr: Some(("units", "hours since 1970-01-01")),
+                    data: vec![0., 1.],
+                },
+            ],
+        );
+        let (_dir, single) = provider_for_cdf1(&bytes, hourly_temporal(), 1);
+        let ds = single.sample_at(3600.).unwrap();
+        assert!(ds.coords.contains_key("forecast"));
+        assert_eq!(
+            field_of(&ds, "U"),
+            (vec!["x".into()], vec![2], vec![3., 4.])
+        );
+
+        let (_dir, bracket) = provider_for_cdf1(&bytes, hourly_temporal(), 2);
+        let ds = bracket.sample_at(3600.).unwrap();
+        assert_eq!(
+            field_of(&ds, "U"),
+            (
+                vec!["time".into(), "x".into()],
+                vec![2, 2],
+                vec![3., 4., 5., 6.]
+            )
+        );
+        assert_eq!(coord_of(&ds, "time"), [3600., 7200.]);
+    }
+
+    #[test]
+    fn provider_holds_the_last_bracket_when_the_successor_has_no_time_axis() {
+        let dir = tempfile::tempdir().unwrap();
+        let floor = build_cdf1(
+            &[("time", 2), ("x", 2)],
+            &[VarSpec {
+                name: "U",
+                dimids: vec![0, 1],
+                attr: None,
+                data: vec![1., 2., 3., 4.],
+            }],
+        );
+        let successor = build_cdf1(
+            &[("x", 2)],
+            &[VarSpec {
+                name: "U",
+                dimids: vec![0],
+                attr: None,
+                data: vec![5., 6.],
+            }],
+        );
+        std::fs::write(dir.path().join("input-00.nc"), floor).unwrap();
+        std::fs::write(dir.path().join("input-02.nc"), successor).unwrap();
+        let loader = crate::DataSource::new(
+            "boundary",
+            "netcdf",
+            format!("file://{}/input-[hour].nc", dir.path().display()),
+        )
+        .variables(["U"])
+        .temporal(
+            crate::SourceTemporal::new(
+                time::OffsetDateTime::UNIX_EPOCH,
+                time::Duration::hours(1),
+                time::Duration::hours(2),
+            )
+            .records_per_sample(2),
+        );
+        let cache = crate::Cache::builder()
+            .data_dir(dir.path().join("cache"))
+            .build()
+            .unwrap();
+        let provider = crate::Provider::new(loader, std::sync::Arc::new(cache), None).unwrap();
+        let ds = provider.sample_at(3600.).unwrap();
+        assert_eq!(field_of(&ds, "U").2, [3., 4., 3., 4.]);
+        assert_eq!(coord_of(&ds, "time"), [3600., 3600.]);
+
+        let err = provider.sample_at(7200.).unwrap_err().to_string();
+        assert!(
+            err.contains("source 'boundary': no time dimension found"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn provider_reports_missing_or_ambiguous_time_and_honors_an_explicit_name() {
+        let bytes = build_cdf1(
+            &[("Time", 2), ("time", 2)],
+            &[VarSpec {
+                name: "U",
+                dimids: vec![1, 0],
+                attr: None,
+                data: vec![1., 2., 3., 4.],
+            }],
+        );
+        let (_dir, provider) = provider_for_cdf1(&bytes, hourly_temporal(), 1);
+        let err = provider.sample_at(0.).unwrap_err().to_string();
+        assert!(
+            err.contains("source 'WRF': ambiguous time dimensions [\"Time\", \"time\"]"),
+            "{err}"
+        );
+        let mut temporal = hourly_temporal();
+        temporal["time_variable"] = "time".into();
+        let (_dir, provider) = provider_for_cdf1(&bytes, temporal, 1);
+        assert_eq!(
+            field_of(&provider.sample_at(3600.).unwrap(), "U").2,
+            [3., 4.]
+        );
+
+        let bytes = build_cdf1(
+            &[("x", 2)],
+            &[VarSpec {
+                name: "U",
+                dimids: vec![0],
+                attr: None,
+                data: vec![1., 2.],
+            }],
+        );
+        let (_dir, provider) = provider_for_cdf1(&bytes, hourly_temporal(), 1);
+        let err = provider.sample_at(0.).unwrap_err().to_string();
+        assert!(
+            err.contains("source 'WRF': no time dimension found"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn static_provider_drops_the_singleton_wrf_time_axis() {
+        let bytes = build_cdf1(
+            &[("Time", 1), ("x", 2)],
+            &[VarSpec {
+                name: "U",
+                dimids: vec![0, 1],
+                attr: None,
+                data: vec![1., 2.],
+            }],
+        );
+        let (_dir, mut provider) = provider_for_cdf1(&bytes, serde_json::Value::Null, 1);
+        assert_eq!(provider.materialize().unwrap()["U"].dims, ["x"]);
+        assert_eq!(
+            field_of(&provider.sample_at(5400.).unwrap(), "U"),
+            (vec!["x".into()], vec![2], vec![1., 2.])
+        );
+        let err = provider
+            .sample_windows_at(
+                0.,
+                &[
+                    crate::DimWindow::new().range("Time", 0, 1).into(),
+                    crate::DimWindow::new().range("x", 0, 1).into(),
+                ],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("subset of the time dimension 'Time'"), "{err}");
     }
 
     const NREC: usize = 4;
