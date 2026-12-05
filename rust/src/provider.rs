@@ -1371,10 +1371,7 @@ impl Provider {
         match self.cadence()? {
             None => {
                 let ds = files.file(self, OffsetDateTime::UNIX_EPOCH, select)?;
-                let singleton = match time_dims(&ds).as_slice() {
-                    &[dim] if axis_len(&ds, dim) == Some(1) => Some(dim.to_string()),
-                    _ => None,
-                };
+                let singleton = self.static_time_dim(&ds, select)?.map(str::to_owned);
                 let mut ds = Arc::try_unwrap(ds).unwrap_or_else(|shared| (*shared).clone());
                 if let Some(dim) = singleton {
                     for field in ds.variables.values_mut().filter(|f| f.dims.contains(&dim)) {
@@ -1385,6 +1382,45 @@ impl Provider {
             }
             Some(cadence) => self.sample_anchor(&cadence, cadence.anchor(t), select, files),
         }
+    }
+
+    fn static_time_dim<'a>(
+        &self,
+        ds: &'a NativeDataset,
+        select: &Selection,
+    ) -> Result<Option<&'a str>> {
+        let &[dim] = time_dims(ds).as_slice() else {
+            return Ok(None);
+        };
+        let fields = ds.variables.iter().filter_map(|(name, field)| {
+            let axis = field.dims.iter().position(|d| d == dim)?;
+            Some((name, field, axis))
+        });
+        if fields
+            .clone()
+            .any(|(_, field, axis)| field.shape[axis] != 1)
+        {
+            return Ok(None);
+        }
+        // Zarr positional selection can turn a longer record axis into a
+        // singleton. Check its full shape through metadata, without fetching
+        // the remaining records. NetCDF refuses a subset of a time axis.
+        if let Selection::Orthogonal(axes) = select {
+            if self.store_backed() {
+                for (name, field, axis) in fields {
+                    if axes.len() == field.dims.len()
+                        && !matches!(axes[axis], AxisSelect::All)
+                        && self
+                            .array_shape(name)?
+                            .and_then(|shape| shape.get(axis).copied())
+                            != Some(1)
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(Some(dim))
     }
 
     /// The DISCRETE sample at cadence anchor `anchor`: the at-or-before record
@@ -1403,7 +1439,9 @@ impl Provider {
         let temporal = &cadence.temporal;
         let file_anchor = temporal.file_anchor(anchor);
         let file = files.file(self, file_anchor, select)?;
-        let time_dim = self.file_time_dim(temporal, &file)?;
+        let time_dim = self
+            .file_time_dim(temporal, &file)?
+            .ok_or_else(|| self.record_dim_error("no time dimension found"))?;
         let rec = file_record(
             self.axis_memo
                 .record_index(&file, temporal, time_dim, anchor, file_anchor),
@@ -1433,7 +1471,9 @@ impl Provider {
         // by the file's own time axis when it decodes (spec/esm-sources.md §2.5).
         let file0_anchor = temporal.file_anchor(anchor);
         let file0 = files.file(self, file0_anchor, select)?;
-        let dim0 = self.file_time_dim(temporal, &file0)?;
+        let dim0 = self
+            .file_time_dim(temporal, &file0)?
+            .ok_or_else(|| self.record_dim_error("no time dimension found"))?;
         let rec0 = file_record(
             self.axis_memo
                 .record_index(&file0, temporal, dim0, anchor, file0_anchor),
@@ -1456,22 +1496,23 @@ impl Provider {
                 files.file(self, next_file_anchor, select).ok()
             };
             if let Some(file1) = file1 {
-                let dim1 = self.file_time_dim(temporal, &file1)?;
-                let r1 = file_record(
-                    self.axis_memo.record_index(
-                        &file1,
-                        temporal,
-                        dim1,
-                        next_anchor,
+                if let Some(dim1) = self.file_time_dim(temporal, &file1)? {
+                    let r1 = file_record(
+                        self.axis_memo.record_index(
+                            &file1,
+                            temporal,
+                            dim1,
+                            next_anchor,
+                            next_file_anchor,
+                        ),
                         next_file_anchor,
-                    ),
-                    next_file_anchor,
-                );
-                if let Some(r1) = r1
-                    .ok()
-                    .filter(|&r| axis_len(&file1, dim1).is_some_and(|n| r < n))
-                {
-                    succ = Some((dim1.to_owned(), file1, r1));
+                    );
+                    if let Some(r1) = r1
+                        .ok()
+                        .filter(|&r| axis_len(&file1, dim1).is_some_and(|n| r < n))
+                    {
+                        succ = Some((dim1.to_owned(), file1, r1));
+                    }
                 }
             }
         }
@@ -1528,17 +1569,18 @@ impl Provider {
 
     /// The on-disk dimension for this file, which may differ from the axis
     /// name advertised to a two-record consumer before any file is opened.
+    /// A successor without an inferred axis has no records to contribute.
     fn file_time_dim<'a>(
         &self,
         temporal: &'a SourceTemporal,
         file: &'a NativeDataset,
-    ) -> Result<&'a str> {
+    ) -> Result<Option<&'a str>> {
         if !temporal.infer_time_dim() {
-            return Ok(&temporal.time_dim);
+            return Ok(Some(&temporal.time_dim));
         }
         match time_dims(file).as_slice() {
-            [dim] => Ok(dim),
-            [] => Err(self.record_dim_error("no time dimension found")),
+            [dim] => Ok(Some(dim)),
+            [] => Ok(None),
             dims => Err(self.record_dim_error(format!("ambiguous time dimensions {dims:?}"))),
         }
     }
@@ -1895,13 +1937,12 @@ fn has_cf_time_coord(ds: &NativeDataset, dim: &str) -> bool {
         .is_some_and(is_cf_time_units)
 }
 
-/// Prefer CF coordinates, then dimensions named `time` in any case. Collect
-/// distinct names so ambiguity is independent of projection order.
+/// Rank dimensions carried by the projected data: CF coordinates first, then
+/// names matching `time` in any case.
 fn time_dims(ds: &NativeDataset) -> Vec<&str> {
     let dims: BTreeSet<&str> = ds
         .variables
         .values()
-        .chain(ds.coords.values().map(|c| &c.field))
         .flat_map(|f| f.dims.iter().map(String::as_str))
         .filter(|d| is_time_dim(ds, d))
         .collect();

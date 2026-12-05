@@ -196,8 +196,9 @@ file covering it (the same file or the next one), found as above, so a record
 and its time agree: in a file with a gap the successor of the last record
 before the gap is that record again, never the one after the gap. When the
 successor's file cannot be read or its record is outside that file, the floor
-record is held (`[r, r]`, equal times). The bracket's time coordinate is
-always the two anchors, never the file's own times.
+record is held (`[r, r]`, equal times). Rust also holds the floor record when
+the successor file has no candidate record dimension. The bracket's time
+coordinate is always the two anchors, never the file's own times.
 
 **Decoding.** `decode_time_axis(values, units, calendar)` (Python and Julia;
 Rust `decode_time_axis(&values, units, calendar, fill)`) gives the axis as
@@ -318,13 +319,14 @@ Python and Julia take as `time_origin` and Rust as
 | `reader_options` | the reader's decode options, checked against the reader when the provider is built |
 
 When `time_variable` is absent, Python and Julia default to `time`. Rust
-looks for a dimension whose same-named coordinate has CF `since` units, then
-for a dimension named `time` ignoring case. The sample fails if there is no
-candidate or if the applicable rule finds multiple candidates. An explicit
+considers dimensions carried by the projected data variables. It looks for a
+dimension whose same-named coordinate has CF `since` units, then for a dimension
+named `time` ignoring case. The sample fails if the covering file has no candidate
+or if the applicable rule finds multiple candidates. An explicit
 `time_variable` gives the exact on-disk name. In Rust, two-record samples
 use `time` for an inferred record axis and the declared name for an explicit
-one. A time-invariant Rust provider drops a recognized singleton time axis
-from its data variables.
+one. A time-invariant Rust provider drops a recognized time axis from its data
+variables when it has length one on disk.
 
 `url_override` replaces `url_template` and drops the mirrors (a deployment's
 local copy). It is an esm template too, so it cannot carry

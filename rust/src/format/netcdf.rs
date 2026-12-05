@@ -1678,6 +1678,99 @@ mod tests {
     }
 
     #[test]
+    fn provider_ignores_cf_coordinates_outside_the_projection_when_inferring_time() {
+        let bytes = build_cdf1(
+            &[("time", 3), ("x", 2), ("forecast", 2)],
+            &[
+                VarSpec {
+                    name: "U",
+                    dimids: vec![0, 1],
+                    attr: None,
+                    data: vec![1., 2., 3., 4., 5., 6.],
+                },
+                VarSpec {
+                    name: "forecast",
+                    dimids: vec![2],
+                    attr: Some(("units", "hours since 1970-01-01")),
+                    data: vec![0., 1.],
+                },
+            ],
+        );
+        let (_dir, single) = provider_for_cdf1(&bytes, hourly_temporal(), 1);
+        let ds = single.sample_at(3600.).unwrap();
+        assert!(ds.coords.contains_key("forecast"));
+        assert_eq!(
+            field_of(&ds, "U"),
+            (vec!["x".into()], vec![2], vec![3., 4.])
+        );
+
+        let (_dir, bracket) = provider_for_cdf1(&bytes, hourly_temporal(), 2);
+        let ds = bracket.sample_at(3600.).unwrap();
+        assert_eq!(
+            field_of(&ds, "U"),
+            (
+                vec!["time".into(), "x".into()],
+                vec![2, 2],
+                vec![3., 4., 5., 6.]
+            )
+        );
+        assert_eq!(coord_of(&ds, "time"), [3600., 7200.]);
+    }
+
+    #[test]
+    fn provider_holds_the_last_bracket_when_the_successor_has_no_time_axis() {
+        let dir = tempfile::tempdir().unwrap();
+        let floor = build_cdf1(
+            &[("time", 2), ("x", 2)],
+            &[VarSpec {
+                name: "U",
+                dimids: vec![0, 1],
+                attr: None,
+                data: vec![1., 2., 3., 4.],
+            }],
+        );
+        let successor = build_cdf1(
+            &[("x", 2)],
+            &[VarSpec {
+                name: "U",
+                dimids: vec![0],
+                attr: None,
+                data: vec![5., 6.],
+            }],
+        );
+        std::fs::write(dir.path().join("input-00.nc"), floor).unwrap();
+        std::fs::write(dir.path().join("input-02.nc"), successor).unwrap();
+        let loader = crate::DataSource::new(
+            "boundary",
+            "netcdf",
+            format!("file://{}/input-[hour].nc", dir.path().display()),
+        )
+        .variables(["U"])
+        .temporal(
+            crate::SourceTemporal::new(
+                time::OffsetDateTime::UNIX_EPOCH,
+                time::Duration::hours(1),
+                time::Duration::hours(2),
+            )
+            .records_per_sample(2),
+        );
+        let cache = crate::Cache::builder()
+            .data_dir(dir.path().join("cache"))
+            .build()
+            .unwrap();
+        let provider = crate::Provider::new(loader, std::sync::Arc::new(cache), None).unwrap();
+        let ds = provider.sample_at(3600.).unwrap();
+        assert_eq!(field_of(&ds, "U").2, [3., 4., 3., 4.]);
+        assert_eq!(coord_of(&ds, "time"), [3600., 3600.]);
+
+        let err = provider.sample_at(7200.).unwrap_err().to_string();
+        assert!(
+            err.contains("source 'boundary': no time dimension found"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn provider_reports_missing_or_ambiguous_time_and_honors_an_explicit_name() {
         let bytes = build_cdf1(
             &[("Time", 2), ("time", 2)],
