@@ -49,9 +49,9 @@ jobs:
       - name: Install (all reader stacks)
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[netcdf,shapefile,zarr,geotiff,test]"
+          pip install -e ".[netcdf,shapefile,zarr,geotiff,parquet,test]"
       - name: pytest
-        run: pytest -q
+        run: pytest -q --durations=10
 
   python-lean:
     name: Python, no optional extras

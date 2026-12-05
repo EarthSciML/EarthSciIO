@@ -114,7 +114,11 @@ function prepare_julia_env(; io = stderr)
         # `develop` (not `add`) — EarthSciIO is read from THIS working tree, so
         # the dumpers exercise the checkout under test and the resolver sees its
         # `[compat]`. It resolves the deps written above in the same pass.
-        _offline_first(() -> Pkg.develop(Pkg.PackageSpec(path = PKG_DIR); io = io))
+        # Store the checkout relative to this environment so a restored
+        # manifest still points at the checkout on the current runner.
+        cd(env) do
+            _offline_first(() -> Pkg.develop(Pkg.PackageSpec(path = relpath(PKG_DIR, pwd())); io = io))
+        end
     end
     _offline_first(() -> Pkg.instantiate(; io = io))
     warm || write(stamp_file, _stamp(deps))

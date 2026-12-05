@@ -38,6 +38,7 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: "3.11"
+          cache: pip
       # Every extra a corpus case's format needs must be installed here, because
       # each one is needed TWICE over — by the Python reader the cross-language
       # step drives, AND by the oracle in `verify.py` that the self-check runs:
@@ -58,9 +59,31 @@ jobs:
       # --- Julia track ----------------------------------------------------- #
       - name: Set up Julia
         uses: julia-actions/setup-julia@v3
+        id: julia
         with:
           version: "1.10"
-      - uses: julia-actions/cache@v3
+      - name: Julia conformance cache key
+        id: julia-key
+        env:
+          JULIA_VERSION: ${{ steps.julia.outputs.julia-version }}
+          PROJECT: ${{ hashFiles('julia/Project.toml', 'conformance/dumpers/julia_env.jl') }}
+        run: |
+          prefix="esio-conformance-julia-v1-$RUNNER_OS-$RUNNER_ARCH-$JULIA_VERSION-$PROJECT"
+          echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+          echo "key=$prefix-$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - name: Restore Julia conformance environment and depot
+        uses: actions/cache/restore@v6
+        id: julia-depot
+        with:
+          path: &julia-conformance-cache |
+            conformance/.julia-env
+            ~/.julia/artifacts
+            ~/.julia/packages
+            ~/.julia/registries
+            ~/.julia/compiled
+            ~/.julia/scratchspaces
+          key: ${{ steps.julia-key.outputs.key }}
+          restore-keys: ${{ steps.julia-key.outputs.prefix }}-
       # EarthSciIO keeps its zarr/shapefile/parquet/geotiff decode backends in
       # weakdep EXTENSIONS, so `Pkg.instantiate()` on `julia/Project.toml` does
       # NOT install them and a bare `--project=julia` cannot import them. Resolve
@@ -70,7 +93,20 @@ jobs:
       # stacked onto LOAD_PATH mixes manifests and fails to precompile (see
       # conformance/dumpers/julia_env.jl).
       - name: Prepare the Julia conformance environment (EarthSciIO + its weakdeps)
-        run: julia conformance/dumpers/julia_env.jl
+        env:
+          EXACT_CACHE_HIT: ${{ steps.julia-depot.outputs.cache-hit }}
+        run: |
+          if [[ "$EXACT_CACHE_HIT" != true ]]; then
+            # A previous week can warm the depot, but resolve a fresh manifest.
+            rm -f conformance/.julia-env/.esio-env-stamp
+          fi
+          julia conformance/dumpers/julia_env.jl
+      - name: Save Julia conformance environment and depot
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.julia-depot.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: *julia-conformance-cache
+          key: ${{ steps.julia-key.outputs.key }}
 
       # --- Rust track ------------------------------------------------------ #
       - name: Set up Rust
