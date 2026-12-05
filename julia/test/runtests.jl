@@ -11,7 +11,7 @@ import TiffImages  # activates the EarthSciIOTiffImagesExt weakdep ext for the g
 # take!, spec/prefetch.md §3.10) than on several; say which one this run took.
 @info "EarthSciIO tests" Threads.nthreads()
 
-@testset "EarthSciIO — Julia track: cache + transport + store + readers + provider" begin
+@testset verbose = true "EarthSciIO — Julia track: cache + transport + store + readers + provider" begin
     # component (a): cache / transport / store
     include("test_cache.jl")
     include("test_file_source_revalidate.jl")   # rung 0: the file:// source recheck
