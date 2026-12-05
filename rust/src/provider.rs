@@ -14,7 +14,8 @@
 //! # CONST vs DISCRETE (plan §4.2)
 //!
 //! - **CONST** — no `temporal`: [`materialize`](Provider::materialize) reads the
-//!   single file once; [`refresh`](Provider::refresh) is a no-op (`None`);
+//!   single file once and drops a recognized singleton time axis from its
+//!   data variables; [`refresh`](Provider::refresh) is a no-op (`None`);
 //!   [`refresh_times`](Provider::refresh_times) is empty.
 //! - **DISCRETE** — has `temporal`: `refresh(t)` snaps `t` to the loader's
 //!   cadence anchor and, when the anchor changed, re-reads the matching record
@@ -44,8 +45,8 @@ use crate::cache::{Cache, FetchRequest};
 use crate::calendar::CalendarPeriod;
 use crate::error::{Error, Result};
 use crate::format::{
-    ArrayData, AxisSelect, Coord, DType, FormatRegistry, NativeDataset, NativeField, Reader,
-    Selection,
+    is_cf_time_units, ArrayData, AxisSelect, Coord, DType, FormatRegistry, NativeDataset,
+    NativeField, Reader, Selection,
 };
 use crate::time_axis::AxisMemo;
 
@@ -108,8 +109,11 @@ pub struct SourceTemporal {
     pub frequency: CalendarPeriod,
     /// Time span covered by one file (drives which URL/file is fetched).
     pub file_period: CalendarPeriod,
-    /// Name of the record/time dimension to slice on (default `"time"`).
+    /// Name of the two-record sample axis (default `"time"`). A different
+    /// name also specifies the on-disk dimension. Use [`time_dim`](Self::time_dim)
+    /// to specify the exact on-disk name `"time"`.
     pub time_dim: String,
+    infer_time_dim: bool,
     /// Number of records [`Provider::refresh`] returns per sample. `None` or
     /// `Some(1)` (default) returns the single at-or-before record with `time_dim`
     /// dropped (held piecewise-constant); `Some(2)` returns the two bracketing
@@ -126,7 +130,7 @@ pub struct SourceTemporal {
 
 impl SourceTemporal {
     /// A temporal block with `frequency` cadence and `file_period` files,
-    /// anchored at `start`, open-ended, slicing on the `time` dimension. Each
+    /// anchored at `start`, open-ended, detecting the file's time dimension. Each
     /// period is a [`CalendarPeriod`] or a fixed [`time::Duration`].
     pub fn new(
         start: OffsetDateTime,
@@ -139,6 +143,7 @@ impl SourceTemporal {
             frequency: frequency.into(),
             file_period: file_period.into(),
             time_dim: "time".to_string(),
+            infer_time_dim: true,
             records_per_sample: None,
         }
     }
@@ -149,10 +154,15 @@ impl SourceTemporal {
         self
     }
 
-    /// Override the record/time dimension name (default `"time"`).
+    /// Use this exact dimension in the file and in two-record samples.
     pub fn time_dim(mut self, dim: impl Into<String>) -> Self {
         self.time_dim = dim.into();
+        self.infer_time_dim = false;
         self
+    }
+
+    fn infer_time_dim(&self) -> bool {
+        self.infer_time_dim && self.time_dim == "time"
     }
 
     /// Set the number of records returned per sample. `1` (piecewise-constant
@@ -852,8 +862,8 @@ impl Provider {
         match self.loader.temporal.clone() {
             None => {
                 let effective = sel.unwrap_or(&self.loader.select);
-                let file = self.resolve(OffsetDateTime::UNIX_EPOCH)?;
-                let ds = self.read_file(&file, effective)?;
+                let ds =
+                    self.sample_from(OffsetDateTime::UNIX_EPOCH, effective, &mut FreshFiles)?;
                 if sel.is_none() {
                     self.coords = ds.coords;
                     self.buffers = ds.variables;
@@ -1361,7 +1371,17 @@ impl Provider {
         match self.cadence()? {
             None => {
                 let ds = files.file(self, OffsetDateTime::UNIX_EPOCH, select)?;
-                Ok(Arc::try_unwrap(ds).unwrap_or_else(|shared| (*shared).clone()))
+                let singleton = match time_dims(&ds).as_slice() {
+                    &[dim] if axis_len(&ds, dim) == Some(1) => Some(dim.to_string()),
+                    _ => None,
+                };
+                let mut ds = Arc::try_unwrap(ds).unwrap_or_else(|shared| (*shared).clone());
+                if let Some(dim) = singleton {
+                    for field in ds.variables.values_mut().filter(|f| f.dims.contains(&dim)) {
+                        *field = select_record(field, &dim, 0)?;
+                    }
+                }
+                Ok(ds)
             }
             Some(cadence) => self.sample_anchor(&cadence, cadence.anchor(t), select, files),
         }
@@ -1383,13 +1403,14 @@ impl Provider {
         let temporal = &cadence.temporal;
         let file_anchor = temporal.file_anchor(anchor);
         let file = files.file(self, file_anchor, select)?;
+        let time_dim = self.file_time_dim(temporal, &file)?;
         let rec = file_record(
             self.axis_memo
-                .record_index(&file, temporal, anchor, file_anchor),
+                .record_index(&file, temporal, time_dim, anchor, file_anchor),
             file_anchor,
         )?;
         Ok(NativeDataset {
-            variables: slice_record_buffers(&file, temporal.time_dim.as_str(), rec)?,
+            variables: slice_record_buffers(&file, time_dim, rec)?,
             coords: file.coords.clone(),
         })
     }
@@ -1407,15 +1428,15 @@ impl Provider {
         files: &mut dyn FileSource,
     ) -> Result<NativeDataset> {
         let temporal = &cadence.temporal;
-        let time_dim = temporal.time_dim.as_str();
 
         // rec0 = the floor (at-or-before) record in file0, as the single path does:
         // by the file's own time axis when it decodes (spec/esm-sources.md §2.5).
         let file0_anchor = temporal.file_anchor(anchor);
         let file0 = files.file(self, file0_anchor, select)?;
+        let dim0 = self.file_time_dim(temporal, &file0)?;
         let rec0 = file_record(
             self.axis_memo
-                .record_index(&file0, temporal, anchor, file0_anchor),
+                .record_index(&file0, temporal, dim0, anchor, file0_anchor),
             file0_anchor,
         )?;
 
@@ -1425,7 +1446,7 @@ impl Provider {
         // clamp): degenerate [rec0, rec0].
         let next_anchor = temporal.next_record_anchor(anchor);
         let has_succ = temporal.end.is_none_or(|end| next_anchor < end);
-        let mut succ: Option<(Arc<NativeDataset>, usize)> = None;
+        let mut succ = None;
         if has_succ {
             let next_file_anchor = temporal.file_anchor(next_anchor);
             // A read failure at the seam is end-of-data, not an error.
@@ -1435,30 +1456,49 @@ impl Provider {
                 files.file(self, next_file_anchor, select).ok()
             };
             if let Some(file1) = file1 {
+                let dim1 = self.file_time_dim(temporal, &file1)?;
                 let r1 = file_record(
-                    self.axis_memo
-                        .record_index(&file1, temporal, next_anchor, next_file_anchor),
+                    self.axis_memo.record_index(
+                        &file1,
+                        temporal,
+                        dim1,
+                        next_anchor,
+                        next_file_anchor,
+                    ),
                     next_file_anchor,
                 );
-                if let Some(r1) = r1.ok().filter(|&r| r < time_len(&file1, time_dim)) {
-                    succ = Some((file1, r1));
+                if let Some(r1) = r1
+                    .ok()
+                    .filter(|&r| axis_len(&file1, dim1).is_some_and(|n| r < n))
+                {
+                    succ = Some((dim1.to_owned(), file1, r1));
                 }
             }
         }
-        let (file1, rec1, t1_epoch) = match succ {
-            Some((f, r)) => (f, r, self.loader.seconds(next_anchor)),
+        let (dim1, file1, rec1, t1_epoch) = match &succ {
+            Some((dim, file, rec)) => (dim.as_str(), file, *rec, self.loader.seconds(next_anchor)),
             // Degenerate bracket: hold the last record, equal timestamps.
-            None => (file0.clone(), rec0, self.loader.seconds(anchor)),
+            None => (dim0, &file0, rec0, self.loader.seconds(anchor)),
         };
         let t0_epoch = self.loader.seconds(anchor);
+
+        // Keep the advertised sample axis name when the source leaves the
+        // on-disk name implicit (e.g. WRF's `Time` becomes `time`).
+        let time_dim = temporal.time_dim.as_str();
+        if dim0 != time_dim && axis_len(&file0, time_dim).is_some() {
+            return Err(self.record_dim_error(format!(
+                "cannot use {time_dim:?} for a bracket over {dim0:?}: the file already has a {time_dim:?} dimension"
+            )));
+        }
 
         // Stack rec0 (file0) and rec1 (successor file) along the leading time axis.
         let mut variables = HashMap::with_capacity(file0.variables.len());
         for (name, field) in &file0.variables {
-            let is_temporal = field.dims.first().map(String::as_str) == Some(time_dim);
-            let stacked = if is_temporal {
+            let stacked = if field.dims.iter().any(|d| d == dim0) {
                 let f1 = file1.variables.get(name).unwrap_or(field);
-                stack_two_records(field, rec0, f1, rec1)?
+                let a = select_record(field, dim0, rec0)?;
+                let b = select_record(f1, dim1, rec1)?;
+                stack_two_records(a, b, time_dim)?
             } else {
                 field.clone() // non-temporal variables pass through whole
             };
@@ -1468,6 +1508,7 @@ impl Provider {
         // bracket timestamps, in seconds from the time origin (the seam the ESS
         // adapter reads).
         let mut coords = file0.coords.clone();
+        coords.remove(dim0);
         coords.insert(
             time_dim.to_string(),
             Coord {
@@ -1483,6 +1524,33 @@ impl Provider {
             },
         );
         Ok(NativeDataset { variables, coords })
+    }
+
+    /// The on-disk dimension for this file, which may differ from the axis
+    /// name advertised to a two-record consumer before any file is opened.
+    fn file_time_dim<'a>(
+        &self,
+        temporal: &'a SourceTemporal,
+        file: &'a NativeDataset,
+    ) -> Result<&'a str> {
+        if !temporal.infer_time_dim() {
+            return Ok(&temporal.time_dim);
+        }
+        match time_dims(file).as_slice() {
+            [dim] => Ok(dim),
+            [] => Err(self.record_dim_error("no time dimension found")),
+            dims => Err(self.record_dim_error(format!("ambiguous time dimensions {dims:?}"))),
+        }
+    }
+
+    fn record_dim_error(&self, detail: impl std::fmt::Display) -> Error {
+        Error::Format {
+            format: self.loader.format.clone(),
+            detail: format!(
+                "source '{}': {detail}; set temporal.time_variable to the file's record dimension",
+                self.loader.name
+            ),
+        }
     }
 
     /// [`with_window`](Self::with_window)'s preconditions for one window, all
@@ -1515,12 +1583,15 @@ impl Provider {
             )));
         };
         if let Some(temporal) = &self.loader.temporal {
-            if named.contains_key(&temporal.time_dim) {
+            if let Some(dim) = named.keys().find(|d| {
+                *d == &temporal.time_dim
+                    || (temporal.infer_time_dim() && d.eq_ignore_ascii_case("time"))
+            }) {
                 return Err(refuse(format!(
                     "the window names '{}', loader '{}''s time_dim: records are the \
                      Provider's (it owns the cadence), so a window never names the \
                      record axis",
-                    temporal.time_dim, self.loader.name
+                    dim, self.loader.name
                 )));
             }
         }
@@ -1790,10 +1861,12 @@ fn slice_window(
                 })
                 .collect(),
             _ => match axis_len(ds, dim) {
+                Some(len) if !is_time_dim(ds, dim) => axis.resolve_in(len, format)?,
                 // The union read this dimension whole for some OTHER window, so
                 // the reader never refused this window's subset of a time axis:
-                // refuse it here, as the window's own read would.
-                Some(_) if is_time_dim(ds, dim) => {
+                // refuse it here, even if sampling already dropped or renamed
+                // the file's record axis.
+                _ => {
                     return Err(Error::Format {
                         format: format.to_string(),
                         detail: format!(
@@ -1803,8 +1876,6 @@ fn slice_window(
                         ),
                     })
                 }
-                Some(len) => axis.resolve_in(len, format)?,
-                None => continue, // carried by no field: the union read refused it
             },
         };
         picks.insert(dim.clone(), positions);
@@ -1812,19 +1883,38 @@ fn slice_window(
     Ok(ds.take_by_name(&picks))
 }
 
-/// Is `dim` the decoded dataset's time axis? A same-named coordinate with CF
-/// `"<step> since <ref>"` units, or a dimension literally named `time` — the
-/// union of the readers' rules, since only a refusal rests on it.
+/// Is `dim` protected from spatial selection by the readers' time-axis rules?
 fn is_time_dim(ds: &NativeDataset, dim: &str) -> bool {
-    let cf = ds
-        .coords
+    dim.eq_ignore_ascii_case("time") || has_cf_time_coord(ds, dim)
+}
+
+fn has_cf_time_coord(ds: &NativeDataset, dim: &str) -> bool {
+    ds.coords
         .get(dim)
         .and_then(|c| c.units.as_deref())
-        .is_some_and(|u| {
-            u.split_whitespace()
-                .any(|w| w.eq_ignore_ascii_case("since"))
-        });
-    cf || dim.eq_ignore_ascii_case("time")
+        .is_some_and(is_cf_time_units)
+}
+
+/// Prefer CF coordinates, then dimensions named `time` in any case. Collect
+/// distinct names so ambiguity is independent of projection order.
+fn time_dims(ds: &NativeDataset) -> Vec<&str> {
+    let dims: BTreeSet<&str> = ds
+        .variables
+        .values()
+        .chain(ds.coords.values().map(|c| &c.field))
+        .flat_map(|f| f.dims.iter().map(String::as_str))
+        .filter(|d| is_time_dim(ds, d))
+        .collect();
+    let cf: Vec<_> = dims
+        .iter()
+        .copied()
+        .filter(|d| has_cf_time_coord(ds, d))
+        .collect();
+    if cf.is_empty() {
+        dims.into_iter().collect()
+    } else {
+        cf
+    }
 }
 
 /// The length of `dim` in the first field (variable or coordinate) carrying it.
@@ -1844,9 +1934,7 @@ const _: () = {
     let _ = assert_send_sync::<Provider>;
 };
 
-/// Slice cadence record `rec` from every variable carrying `time_dim` as its
-/// leading axis; non-temporal variables pass through whole. Shared by the plain
-/// single-record refresh path and the per-call `select` peek.
+/// Slice cadence record `rec` from variables carrying `time_dim`.
 fn slice_record_buffers(
     ds: &NativeDataset,
     time_dim: &str,
@@ -1854,9 +1942,9 @@ fn slice_record_buffers(
 ) -> Result<HashMap<String, NativeField>> {
     let mut buffers = HashMap::with_capacity(ds.variables.len());
     for (name, field) in &ds.variables {
-        let is_temporal = field.dims.first().map(String::as_str) == Some(time_dim);
+        let is_temporal = field.dims.iter().any(|d| d == time_dim);
         let slice = if is_temporal {
-            field.select_leading(rec)?
+            select_record(field, time_dim, rec)?
         } else {
             field.clone()
         };
@@ -1865,47 +1953,45 @@ fn slice_record_buffers(
     Ok(buffers)
 }
 
-/// Length of `ds` along `time_dim`: from the time coordinate if it carries it,
-/// else the first variable that does, else 0.
-fn time_len(ds: &NativeDataset, time_dim: &str) -> usize {
-    if let Some(coord) = ds.coords.get(time_dim) {
-        if let Some(pos) = coord.field.dims.iter().position(|d| d == time_dim) {
-            return coord.field.shape[pos];
-        }
+/// Drop the record dimension, wherever it is stored in the file.
+fn select_record(field: &NativeField, dim: &str, rec: usize) -> Result<NativeField> {
+    let refuse = |detail: String| Error::Format {
+        format: "native".to_string(),
+        detail,
+    };
+    let axis = field.dims.iter().position(|d| d == dim).ok_or_else(|| {
+        refuse(format!(
+            "field dims {:?} do not carry record dimension {dim:?}",
+            field.dims
+        ))
+    })?;
+    if axis == 0 {
+        return field.select_leading(rec);
     }
-    for field in ds.variables.values() {
-        if let Some(pos) = field.dims.iter().position(|d| d == time_dim) {
-            return field.shape[pos];
-        }
+    let len = field.shape[axis];
+    if rec >= len {
+        return Err(refuse(format!(
+            "record index {rec} out of range ({dim} = {len})"
+        )));
     }
-    0
+    let mut record = field.take_by_name(&HashMap::from([(dim.to_string(), vec![rec])]));
+    record.dims.remove(axis);
+    record.shape.remove(axis);
+    Ok(record)
 }
 
-/// Stack record `rec0` of `f0` and record `rec1` of `f1` along the leading axis,
-/// keeping that axis (the time dim) at length 2. `f0`/`f1` are the same variable
-/// across (possibly) adjacent files, so they share dtype/trailing shape.
-fn stack_two_records(
-    f0: &NativeField,
-    rec0: usize,
-    f1: &NativeField,
-    rec1: usize,
-) -> Result<NativeField> {
-    let a = f0.select_leading(rec0)?; // drops the leading dim -> one record
-    let b = f1.select_leading(rec1)?;
-    let data = concat_array(&a.data, &b.data)?;
-    let mut dims = Vec::with_capacity(a.dims.len() + 1);
-    dims.push(f0.dims[0].clone());
-    dims.extend(a.dims.iter().cloned());
-    let mut shape = Vec::with_capacity(a.shape.len() + 1);
-    shape.push(2);
-    shape.extend(a.shape.iter().cloned());
-    Ok(NativeField {
-        dtype: f0.dtype,
-        dims,
-        shape,
-        data,
-        fill_value: f0.fill_value,
-    })
+/// Stack the floor and successor records along the leading sample axis.
+fn stack_two_records(mut a: NativeField, b: NativeField, time_dim: &str) -> Result<NativeField> {
+    if a.dims != b.dims || a.shape != b.shape {
+        return Err(Error::Format {
+            format: "native".to_string(),
+            detail: "cannot stack two records with different spatial dimensions".to_string(),
+        });
+    }
+    a.dims.insert(0, time_dim.to_string());
+    a.shape.insert(0, 2);
+    a.data = concat_array(&a.data, &b.data)?;
+    Ok(a)
 }
 
 /// Concatenate two same-dtype native arrays end-to-end (used to stack two records

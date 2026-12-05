@@ -312,10 +312,19 @@ Python and Julia take as `time_origin` and Rust as
 |---|---|
 | `metadata.esio_format` | the reader name (`netcdf`, `zarr`, …). This is a convention, not an esm-spec field; it moves to the field the format defines when there is one |
 | `source.url_template`, `source.mirrors` | esm templates (§1), expanded at each file anchor with `substitutions`. `{var}` is bound to the variable when exactly one is read and the caller did not bind it |
-| `temporal` | absent, or with neither `start`, `frequency` nor `file_period`: a time-invariant provider, whose templates cannot hold a `{date:…}` token. Otherwise `start`, `end` (the exclusive end of the data), `frequency` and `file_period` (§2; either alone stands for both) and `time_variable` (the record dimension, default `time`). A field that is `null` or `""` is absent; a present one must be a string |
+| `temporal` | absent, or with neither `start`, `frequency` nor `file_period`: a time-invariant provider, whose templates cannot hold a `{date:…}` token. Otherwise `start`, `end` (the exclusive end of the data), `frequency` and `file_period` (§2; either alone stands for both) and `time_variable` (the record dimension). A field that is `null` or `""` is absent; a present one must be a string |
 | `temporal.start`, `temporal.end` | an ISO 8601 instant: `YYYY-MM-DD`, or a date and time joined by `T` or a space, as `HH:MM`, `HH:MM:SS` or `HH:MM:SS.fff…`, then `Z`, a `±HH:MM` offset (converted to UTC) or nothing (read as UTC) |
 | `temporal.records_per_file` | when an integer, it must equal the number of records in the first file (§2.3); `"auto"` is not checked |
 | `reader_options` | the reader's decode options, checked against the reader when the provider is built |
+
+When `time_variable` is absent, Python and Julia default to `time`. Rust
+looks for a dimension whose same-named coordinate has CF `since` units, then
+for a dimension named `time` ignoring case. The sample fails if there is no
+candidate or if the applicable rule finds multiple candidates. An explicit
+`time_variable` gives the exact on-disk name. In Rust, two-record samples
+use `time` for an inferred record axis and the declared name for an explicit
+one. A time-invariant Rust provider drops a recognized singleton time axis
+from its data variables.
 
 `url_override` replaces `url_template` and drops the mirrors (a deployment's
 local copy). It is an esm template too, so it cannot carry

@@ -529,10 +529,11 @@ impl AxisMemo {
         &self,
         file: &Arc<NativeDataset>,
         temporal: &SourceTemporal,
+        time_dim: &str,
         anchor: OffsetDateTime,
         file_anchor: OffsetDateTime,
     ) -> i64 {
-        if let Some(times) = self.times(file, temporal.time_dim.as_str()) {
+        if let Some(times) = self.times(file, time_dim) {
             let a = anchor.unix_timestamp();
             let lo = times.iter().min();
             let hi = times.iter().max();
