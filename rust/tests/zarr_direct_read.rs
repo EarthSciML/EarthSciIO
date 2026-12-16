@@ -15,9 +15,8 @@
 //!    decodes garbage and fails, it cannot quietly succeed.
 //! 3. **The default did not move.** A loader that says nothing still caches.
 //!
-//! `file://` keeps this hermetic. It is the same `object_store` dispatch S3 uses
-//! — only the backend behind `parse_url_opts` differs — so the code path under
-//! test is the production one.
+//! The tests use local files or a loopback HTTP server through the production
+//! `object_store` dispatch.
 //!
 //! Two `#[ignore]`d online twins read the real InMAP ISRM bucket: one measures
 //! the disk footprint (`isrm_direct_read_writes_nothing_to_disk`), and one pins
@@ -29,11 +28,16 @@
 #![cfg(all(feature = "object-store", not(target_arch = "wasm32")))]
 
 use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::net::TcpListener;
 use std::path::Path;
+use std::sync::mpsc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use earthsciio::{
-    ArrayData, AxisSelect, Cache, DataSource, Provider, Selection, StoreAccess, STORE_ACCESS_ENV,
+    array_shape_object_store, ArrayData, AxisSelect, Cache, DataSource, Provider, Selection,
+    StoreAccess, STORE_ACCESS_ENV,
 };
 
 /// Total bytes of every regular file under `dir` (absent dir ⇒ 0). This is the
@@ -379,6 +383,91 @@ fn array_shape_probe_works_directly_and_writes_nothing() {
         Some(SHAPE.to_vec())
     );
     assert_eq!(bytes_on_disk(&cache_root), 0, "the probe must not cache");
+}
+
+#[test]
+fn direct_http_read_opens_metadata_with_or_without_range_support() {
+    let metadata = r#"{
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [2],
+        "data_type": "uint8",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2]}},
+        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+        "fill_value": 0,
+        "codecs": [{"name": "bytes"}],
+        "attributes": {}
+    }"#;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/store.zarr/", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let (stop, stopped) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let len = metadata.len();
+        let full_range = format!("bytes=0-{}", len - 1);
+        let mut methods = Vec::new();
+        loop {
+            let mut socket = match listener.accept() {
+                Ok((socket, _)) => socket,
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    match stopped.recv_timeout(Duration::from_millis(5)) {
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        _ => break,
+                    }
+                }
+                Err(err) => panic!("accept: {err}"),
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut lines = BufReader::new(&mut socket).lines().map(Result::unwrap);
+            let request = lines.next().unwrap();
+            let mut range = None;
+            for header in lines.take_while(|line| !line.is_empty()) {
+                if let Some((name, value)) = header.split_once(':') {
+                    if name.eq_ignore_ascii_case("range") {
+                        range = Some(value.trim().to_owned());
+                    }
+                }
+            }
+
+            let mut request = request.split_whitespace();
+            let method = request.next().unwrap();
+            let path = request.next().unwrap();
+            methods.push(method.to_owned());
+            let last_modified = "Last-Modified: Thu, 01 Jan 1970 00:00:00 GMT";
+            let response = match (path, method, range.as_deref()) {
+                ("/store.zarr/air/zarr.json" | "/store.zarr/static/zarr.json", "HEAD", _) => format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n{last_modified}\r\nContent-Length: {len}\r\n\r\n"
+                ),
+                // A static server such as Python's http.server ignores Range.
+                ("/store.zarr/static/zarr.json", "GET", _) => format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n{last_modified}\r\nContent-Length: {len}\r\n\r\n{metadata}"
+                ),
+                ("/store.zarr/air/zarr.json", "GET", Some(range)) if range == full_range => format!(
+                    "HTTP/1.1 206 Partial Content\r\nConnection: close\r\n{last_modified}\r\n\
+                     Content-Length: {len}\r\nContent-Range: bytes 0-{}/{len}\r\n\r\n{metadata}",
+                    len - 1
+                ),
+                ("/store.zarr/air/zarr.json", "GET", None) => format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n{last_modified}\r\n\
+                     Transfer-Encoding: chunked\r\n\r\n{len:x}\r\n{metadata}\r\n0\r\n\r\n"
+                ),
+                _ => "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".to_owned(),
+            };
+            socket.write_all(response.as_bytes()).unwrap();
+        }
+        methods
+    });
+
+    let options = [("allow_http".to_string(), "true".to_string())];
+    let shape = array_shape_object_store(&url, "air", &options);
+    let static_shape = array_shape_object_store(&url, "static", &options);
+    drop(stop);
+    assert_eq!(server.join().unwrap(), ["GET", "HEAD", "GET", "GET"]);
+    assert_eq!(shape.expect("open HTTP Zarr metadata"), vec![2]);
+    assert_eq!(static_shape.expect("open static metadata"), vec![2]);
 }
 
 // ---------------------------------------------------------------------------

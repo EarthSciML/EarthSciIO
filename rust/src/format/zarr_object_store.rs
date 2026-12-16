@@ -289,7 +289,7 @@ fn apply_s3_defaults(url_str: &str, options: &mut Vec<(String, String)>) {
 
 /// A `tokio` `block_on` bridge so an async `object_store` store can be used from
 /// the crate's synchronous Zarr API (via zarrs' [`AsyncToSyncStorageAdapter`]).
-struct TokioBlockOn(tokio::runtime::Handle);
+pub(super) struct TokioBlockOn(tokio::runtime::Handle);
 
 impl AsyncToSyncBlockOn for TokioBlockOn {
     fn block_on<F: core::future::Future>(&self, future: F) -> F::Output {
@@ -298,8 +298,8 @@ impl AsyncToSyncBlockOn for TokioBlockOn {
 }
 
 /// The sync storage type: an object_store store, prefix-rooted, adapted to sync.
-type SyncObjectStore =
-    AsyncToSyncStorageAdapter<AsyncObjectStore<PrefixStore<Box<dyn ObjectStore>>>, TokioBlockOn>;
+pub(super) type SyncObjectStore = AsyncToSyncStorageAdapter<AsyncStore, TokioBlockOn>;
+pub(super) type AsyncStore = AsyncObjectStore<PrefixStore<Box<dyn ObjectStore>>>;
 
 /// Build a multi-thread `tokio` runtime for driving `object_store` I/O.
 ///
@@ -334,14 +334,15 @@ fn build_sync_store(
     url_str: &str,
     options: &[(String, String)],
     handle: tokio::runtime::Handle,
-) -> Result<Arc<SyncObjectStore>> {
+) -> Result<(Arc<SyncObjectStore>, Arc<AsyncStore>)> {
     let (store, prefix) = resolve_backend(url_str, options)?;
     let prefixed = PrefixStore::new(store, prefix);
     let async_store = Arc::new(AsyncObjectStore::new(prefixed));
-    Ok(Arc::new(AsyncToSyncStorageAdapter::new(
-        async_store,
+    let sync_store = Arc::new(AsyncToSyncStorageAdapter::new(
+        async_store.clone(),
         TokioBlockOn(handle),
-    )))
+    ));
+    Ok((sync_store, async_store))
 }
 
 /// The read-side store: [`build_sync_store`] plus the two things a *read* of a
@@ -353,11 +354,15 @@ fn build_read_store(
     url_str: &str,
     options: &[(String, String)],
     handle: tokio::runtime::Handle,
-) -> Result<Arc<SanitizedV2<SyncObjectStore>>> {
+) -> Result<Arc<SanitizedV2>> {
     let mut opts = options.to_vec();
     apply_s3_defaults(url_str, &mut opts);
-    let inner = build_sync_store(url_str, &opts, handle)?;
-    Ok(Arc::new(SanitizedV2::new(inner)))
+    let (inner, async_store) = build_sync_store(url_str, &opts, handle.clone())?;
+    Ok(Arc::new(SanitizedV2 {
+        inner,
+        async_store,
+        handle,
+    }))
 }
 
 /// The full (dims-order) shape of array `var` in the store at `url`, read from
@@ -467,7 +472,7 @@ pub fn write_zarr_object_store_with_options(
     options: &[(String, String)],
 ) -> Result<()> {
     let rt = runtime()?;
-    let store = build_sync_store(url, options, rt.handle().clone())?;
+    let (store, _) = build_sync_store(url, options, rt.handle().clone())?;
     super::zarr_write::write_all_to_store(store, url, schema)
 }
 
