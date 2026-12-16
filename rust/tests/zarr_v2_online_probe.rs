@@ -181,3 +181,80 @@ fn a_transport_failure_is_not_an_absence() {
     };
     assert!(!e.is_not_found());
 }
+
+// --------------------------------------------------------------------------- //
+// Chunks: only an AUTHORITATIVE absence is `fill_value` (esm-spec §8.2.1).
+// --------------------------------------------------------------------------- //
+
+fn read_all(cache: Arc<Cache>, base: &str) -> earthsciio::Result<Vec<f64>> {
+    let loader = DataSource::new("mini", "zarr", base).variables(["field"]);
+    let mut p = Provider::new(loader, cache, None)?;
+    let fields = p.materialize()?;
+    match &fields["field"].data {
+        earthsciio::ArrayData::F64(v) => Ok(v.clone()),
+        other => panic!("expected f64 data, got {:?}", other.dtype()),
+    }
+}
+
+/// A chunk the live store reports as absent ("no such file") is how Zarr encodes
+/// a chunk that was never written: it reads as `fill_value`.
+#[test]
+fn a_chunk_the_store_reports_absent_reads_as_fill_value() {
+    let tmp = tempfile::tempdir().expect("tmpdir");
+    let base = fixture(tmp.path());
+    fs::remove_file(tmp.path().join("mini.zarr/field/1.0")).unwrap();
+    let got = read_all(online_cache(tmp.path()), &base).expect("a sparse store reads");
+    assert_eq!(
+        got,
+        vec![0.0, 1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 20.0, 21.0, 22.0, 23.0]
+    );
+}
+
+/// A chunk the store holds but this host cannot read is a read failure: its
+/// existence is unknown, so it must never be filled.
+#[test]
+fn an_unreadable_chunk_is_a_read_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().expect("tmpdir");
+    let base = fixture(tmp.path());
+    let chunk = tmp.path().join("mini.zarr/field/1.0");
+    fs::set_permissions(&chunk, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&chunk).is_ok() {
+        return; // running as root: the permission cannot be denied
+    }
+    let res = read_all(online_cache(tmp.path()), &base);
+    fs::set_permissions(&chunk, fs::Permissions::from_mode(0o644)).unwrap();
+    let err = res.expect_err("an unreadable chunk must not read as fill_value");
+    assert!(err.to_string().contains("1.0"), "error: {err}");
+}
+
+/// Offline, a chunk the cache never received is a read failure: the miss says
+/// only that it was never cached, not that the store left it unwritten. The
+/// metadata probe (`zarr.json` of a v2 store) still reads as absent.
+#[test]
+fn an_offline_chunk_miss_is_a_read_failure() {
+    let tmp = tempfile::tempdir().expect("tmpdir");
+    let base = fixture(tmp.path());
+    // Warm the cache with chunk rows 0 and 2 only.
+    let loader = DataSource::new("mini", "zarr", base.as_str()).variables(["field"]);
+    let mut p = Provider::new(loader, online_cache(tmp.path()), None).expect("provider");
+    let sel = Selection::Orthogonal(vec![AxisSelect::Indices(vec![0, 2]), AxisSelect::All]);
+    p.materialize_with_select(Some(&sel)).expect("warm");
+
+    let offline = Arc::new(
+        Cache::builder()
+            .data_dir(tmp.path().join("cache"))
+            .offline(true)
+            .build()
+            .expect("cache builds"),
+    );
+    let loader = DataSource::new("mini", "zarr", base.as_str()).variables(["field"]);
+    let mut p = Provider::new(loader, offline.clone(), None).expect("provider");
+    let fields = p
+        .materialize_with_select(Some(&sel))
+        .expect("the cached chunks read offline");
+    assert_eq!(fields["field"].shape, vec![2, 4]);
+
+    let err = read_all(offline, &base).expect_err("an offline chunk miss must not be filled");
+    assert!(err.to_string().contains("field/1.0"), "error: {err}");
+}

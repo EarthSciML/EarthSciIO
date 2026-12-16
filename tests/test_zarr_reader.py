@@ -20,6 +20,7 @@ pytest.importorskip("zarr")  # the reader is now built on zarr-python 3.x
 
 from earthsciio import (  # noqa: E402
     Cache,
+    CacheMiss,
     CSVReader,
     DataSource,
     FF10Reader,
@@ -173,20 +174,74 @@ def test_fill_value_zero_is_not_nan(tmp_path):
     np.testing.assert_array_equal(f.data, [0.0, 1.0, 0.0, 2.0])
 
 
-def test_absent_chunk_object_fills_with_fill_value(tmp_path):
-    """A missing chunk object fills its region with fill_value (0.0 here)."""
+def _gap_store(tmp_path):
+    """A 2-chunk v2 array whose second chunk object is not in the offline cache."""
     import json
 
     objs = {
         f"{BASE}/g/.zarray": _zarray((4,), (2,), "<f8"),  # 2 chunks
         f"{BASE}/g/.zattrs": json.dumps({"_ARRAY_DIMENSIONS": ["c"]}).encode(),
         f"{BASE}/g/0": _encode_chunk(np.array([5.0, 6.0], dtype="<f8")),
-        # chunk "1" (cells 2,3) intentionally omitted → filled with 0.0
+        # chunk "1" (cells 2,3) intentionally not cached
     }
     _populate(tmp_path, objs)
-    cache = Cache(root=tmp_path, offline=True, verify=True)
-    f = ZarrReader().read_store(cache, BASE, ["g"]).variables["g"]
+    return Cache(root=tmp_path, offline=True, verify=True)
+
+
+def test_offline_chunk_miss_is_a_read_failure_not_fill_value(tmp_path):
+    """Offline, a chunk the cache lacks says only that it was never cached, not
+    that the store left it unwritten. Filling it with fill_value would hand the
+    consumer values it cannot tell from data (esm-spec §8.2.1), so it raises."""
+    cache = _gap_store(tmp_path)
+    with pytest.raises(CacheMiss) as err:
+        ZarrReader().read_store(cache, BASE, ["g"])
+    assert err.value.resolved_url == f"{BASE}/g/1"
+    # A selection that needs only the cached chunk still reads.
+    f = ZarrReader().read_store(cache, BASE, ["g"], select={"axes": [{"slice": [0, 2]}]})
+    np.testing.assert_array_equal(f.variables["g"].data, [5.0, 6.0])
+
+
+def test_absent_chunk_object_fills_with_fill_value(tmp_path):
+    """A chunk the live store reports as absent ("no such file") is how Zarr
+    encodes a chunk that was never written: it fills its region with fill_value
+    (0.0 here)."""
+    import json
+
+    store = tmp_path / "store" / "sparse.zarr" / "g"
+    store.mkdir(parents=True)
+    (store / ".zarray").write_bytes(_zarray((4,), (2,), "<f8"))
+    (store / ".zattrs").write_text(json.dumps({"_ARRAY_DIMENSIONS": ["c"]}))
+    (store / "0").write_bytes(_encode_chunk(np.array([5.0, 6.0], dtype="<f8")))
+    # chunk "1" (cells 2,3) never written
+    cache = Cache(root=tmp_path / "cache")
+    base = f"file://{tmp_path / 'store' / 'sparse.zarr'}"
+    f = ZarrReader().read_store(cache, base, ["g"]).variables["g"]
     np.testing.assert_array_equal(f.data, [5.0, 6.0, 0.0, 0.0])
+
+
+@pytest.mark.skipif(__import__("os").geteuid() == 0, reason="root reads a 0o000 file")
+def test_unreadable_chunk_is_a_read_failure(tmp_path):
+    """A chunk the store holds but this host cannot read has an unknown
+    existence: it raises rather than reading as fill_value."""
+    import json
+
+    from earthsciio import FetchError
+
+    store = tmp_path / "store" / "locked.zarr" / "g"
+    store.mkdir(parents=True)
+    (store / ".zarray").write_bytes(_zarray((4,), (2,), "<f8"))
+    (store / ".zattrs").write_text(json.dumps({"_ARRAY_DIMENSIONS": ["c"]}))
+    (store / "0").write_bytes(_encode_chunk(np.array([5.0, 6.0], dtype="<f8")))
+    (store / "1").write_bytes(_encode_chunk(np.array([7.0, 8.0], dtype="<f8")))
+    (store / "1").chmod(0o000)
+    try:
+        cache = Cache(root=tmp_path / "cache")
+        base = f"file://{tmp_path / 'store' / 'locked.zarr'}"
+        with pytest.raises(FetchError) as err:
+            ZarrReader().read_store(cache, base, ["g"])
+        assert not err.value.not_found
+    finally:
+        (store / "1").chmod(0o644)
 
 
 def test_synthesized_dims_without_zattrs(tmp_path):

@@ -593,8 +593,19 @@ byte-range machinery). Decode contract:
   int32/int64.
 - **`fill_value` is NOT mapped to NaN** — a deliberate deviation from the NetCDF
   `_FillValue → NaN` rule: in the pinned ISRM store `fill_value == 0.0` is real
-  data. `fill_value` fills only the region of a chunk object that is **absent**
-  (a cache/transport miss for that chunk).
+  data. `fill_value` fills only the region of a chunk object the store
+  **authoritatively reports absent** — HTTP 404/410 or "no such file" — which is
+  how a Zarr store encodes a chunk that was never written. Every other failure
+  to fetch a chunk is a read failure and is raised, never filled (esm-spec
+  §8.2.1): an **offline cache miss** (the cache never received the chunk, which
+  says nothing about the store), a transport error (timeout, 5xx, 403), or a
+  local chunk that exists but cannot be read. An offline miss on a *metadata*
+  object (`zarr.json`, `.zarray`, `.zattrs`, …) still reads as absent, since that
+  is how the v3-then-v2 layout probe works and an array with no metadata at all
+  fails to open anyway. The Julia track has no definitive-absence signal from
+  its transports, so it raises for an absent v2 chunk object online as well; an
+  absent inner chunk recorded in a v3 shard index is authoritative and fills in
+  every track.
 - **Dims / coords** — dim names from `.zattrs` `_ARRAY_DIMENSIONS` (synthesized
   `dim_0…` if absent); **no coordinate arrays** are produced (like the CSV
   reader). `variables` is **required** (the store cannot be enumerated without a

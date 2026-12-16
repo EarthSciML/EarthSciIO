@@ -115,14 +115,24 @@ from ..selection import (
 # --------------------------------------------------------------------------- #
 
 
+#: The Zarr v2/v3 metadata objects (as opposed to chunks or shards): the only
+#: keys an offline cache miss may report as absent.
+_METADATA_NAMES = frozenset({"zarr.json", ".zarray", ".zattrs", ".zgroup", ".zmetadata"})
+
+
+def _is_metadata_key(key: str) -> bool:
+    return key.rsplit("/", 1)[-1] in _METADATA_NAMES
+
+
 def _make_cache_store(cache: Any, base_url: str):
     """Build a ``zarr.abc.store.Store`` that fetches objects through ``cache``.
 
     Defined as a factory (not a module-level class) so the ``zarr`` import stays
     lazy — the base install has no ``zarr``. Returns a :class:`Store` instance
-    whose ``get(key)`` resolves ``<base_url>/<key>`` via ``cache.fetch`` (a cache
-    miss ⇒ ``None``, the zarr "object absent" signal — which yields ``fill_value``,
-    never NaN).
+    whose ``get(key)`` resolves ``<base_url>/<key>`` via ``cache.fetch``. Only an
+    authoritative absence (the store answered "not found", or an offline miss on
+    a metadata key) is ``None``, the zarr "object absent" signal — which yields
+    ``fill_value`` for a chunk, never NaN. Every other failure raises.
     """
     from zarr.abc.store import (
         OffsetByteRequest,
@@ -187,13 +197,23 @@ def _make_cache_store(cache: Any, base_url: str):
             try:
                 entry = self._cache.fetch(url)
             except CacheMiss:
-                return None
+                # Offline, a miss says the object was never cached, not that
+                # the store lacks it. For a METADATA probe that is harmless (an
+                # array with no metadata at all still fails to open); for a
+                # CHUNK, `None` would read as fill_value, turning a read failure
+                # into values the consumer cannot tell from data (esm-spec
+                # §8.2.1). So an offline chunk miss raises.
+                if _is_metadata_key(key):
+                    return None
+                raise
             except FetchError as exc:
                 # zarr's Store contract: a MISSING key is `None`, not an error.
                 # This is not a nicety — zarr-python 3 probes `zarr.json` (v3)
                 # before falling back to `.zarray` (v2), so raising on that 404
-                # makes every v2 store over http/s3 unreadable. Only a
-                # DEFINITIVE absence maps to None; a timeout or 5xx still
+                # makes every v2 store over http/s3 unreadable. And a chunk the
+                # store reports absent is how Zarr encodes one never written (a
+                # sparse array): it reads as fill_value. Only a DEFINITIVE
+                # absence maps to None; a timeout, 5xx or unreadable file still
                 # raises, because answering "absent" there would silently
                 # mis-report a live store as empty.
                 if exc.not_found:

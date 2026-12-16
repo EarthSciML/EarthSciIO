@@ -415,6 +415,8 @@ function _fetch_bytes(cache::Cache, url::AbstractString)
     return read(entry.path)
 end
 
+# An optional METADATA object (`.zattrs`): offline, one the cache does not hold
+# reads as absent. Never used for a chunk — see `_read_v2_chunks`.
 function _fetch_bytes_optional(cache::Cache, url::AbstractString)
     try
         return _fetch_bytes(cache, url)
@@ -427,7 +429,7 @@ end
 # Probe fetch: returns bytes or `nothing` on ANY fetch failure (a missing object).
 # Used only to detect v3 `zarr.json` vs v2 `.zarray` — a missing object is not an
 # error there, it's the other layout (or absence). Distinct from
-# `_fetch_bytes_optional`, which is v2-chunk-specific (only swallows `CacheMiss`).
+# `_fetch_bytes_optional`, which is for optional metadata (only swallows `CacheMiss`).
 function _probe_bytes(cache::Cache, url::AbstractString)
     try
         return _fetch_bytes(cache, url)
@@ -709,8 +711,13 @@ function _read_v2_chunks(cache::Cache, base::AbstractString, a::_ZarrArray, sel_
     data = _alloc_out(sel_indices, meta)
     for ck in _needed_chunks(sel_indices, meta.chunks)
         url = "$base/$arr/" * _chunk_key(ck, meta.dim_sep)
-        raw = _fetch_bytes_optional(cache, url)
-        raw === nothing && continue       # absent chunk object -> keep fill_value
+        # A chunk that cannot be fetched is a read failure, raised — never
+        # `fill_value`. An offline cache miss in particular says only that the
+        # chunk was never cached, not that the store left it unwritten, and
+        # filling it would hand the consumer values it cannot tell from data
+        # (esm-spec §8.2.1). (This track has no definitive-absence signal from
+        # its transports, so an absent v2 chunk object is an error online too.)
+        raw = _fetch_bytes(cache, url)
         carr = _chunk_array(meta, _decompress(meta, raw))
         _scatter_chunk!(data, carr, posmap, ck, OT)
         # `raw`/`carr` are dead here: this chunk is reclaimable before the next fetch.
