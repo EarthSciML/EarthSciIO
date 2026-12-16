@@ -3694,9 +3694,9 @@ dependencies = [
 
 [[package]]
 name = "zarrs_object_store"
-version = "0.7.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b13d6a084c5019fd6d38905308ad3c1336cda043c45e475872b72d3d1c747d5"
+checksum = "f39632e2ce9e862f81e45ae3526ae70cb2ceb4ae0e24e9580d85441e75f16a43"
 dependencies = [
  "async-trait",
  "futures",
