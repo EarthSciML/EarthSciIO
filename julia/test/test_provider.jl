@@ -6,6 +6,8 @@
 # (materialize/refresh/refresh_times/prefetch). Reuses the corpus comparison
 # helpers from test_readers.jl (included first by runtests.jl).
 
+using Dates: DateTime, datetime2unix
+
 # A reader that wraps the real netcdf one and RECORDS what the Provider pushed
 # down. It is how the record-pushdown testset below asserts the other half of the
 # contract: not just that the bracket is unchanged, but that the Provider asked
