@@ -479,6 +479,65 @@ end
     @test got == [5.0, 6.0]
 end
 
+# A 2-chunk v2 array on local disk whose chunk "1" was never written.
+function _z_sparse_file_store(dir)
+    arr = joinpath(dir, "sparse.zarr", "g")
+    mkpath(arr)
+    write(joinpath(arr, ".zarray"), _z_zarray((4,), (2,), "<f8"))
+    write(joinpath(arr, ".zattrs"), JSON.json(Dict("_ARRAY_DIMENSIONS" => ["c"])))
+    write(joinpath(arr, "0"), _z_encode([5.0, 6.0]))
+    return arr, string("file://", joinpath(dir, "sparse.zarr"))
+end
+_z_read_g(cache, base) = vec(read_store(ZarrReader(), cache, base; variables = ["g"]).variables["g"].data)
+
+@testset "zarr: a chunk the store reports absent reads as fill_value" begin
+    dir = mktempdir()
+    _, base = _z_sparse_file_store(dir)
+    @test _z_read_g(Cache(LocalStore(joinpath(dir, "cache")); offline = false), base) ==
+        [5.0, 6.0, 0.0, 0.0]
+end
+
+@testset "zarr: a sparse store warmed online reads offline (absence markers)" begin
+    # The absent chunk is recorded while online (spec/cache-format.md §3.1), so
+    # offline it still reads as fill_value instead of as a cache miss.
+    dir = mktempdir()
+    arr, base = _z_sparse_file_store(dir)
+    root = joinpath(dir, "cache")
+    @test _z_read_g(Cache(LocalStore(root); offline = false), base) == [5.0, 6.0, 0.0, 0.0]
+    marker = joinpath(root, "v1", "absent", cache_key("$base/g/1") * ".json")
+    @test isfile(marker)
+    doc = JSON.parsefile(marker)
+    @test doc["schema"] == "earthsciio/absent/v1"
+    @test doc["url"] == "$base/g/1"
+    @test doc["reason"] == "no such file"
+
+    rm(joinpath(dir, "sparse.zarr"); recursive = true)   # offline never asks
+    @test _z_read_g(Cache(LocalStore(root); offline = true), base) == [5.0, 6.0, 0.0, 0.0]
+end
+
+@testset "zarr: a stale marker is handled like a stale data entry" begin
+    # Offline a marker is served as recorded, as a stale blob is; online it is
+    # never trusted, so a chunk written since is read and replaces it. And a
+    # cached chunk the store has since lost becomes a marker, its blob dropped.
+    dir = mktempdir()
+    arr, base = _z_sparse_file_store(dir)
+    root = joinpath(dir, "cache")
+    online = Cache(LocalStore(root); offline = false)
+    offline = Cache(LocalStore(root); offline = true)
+    marker = joinpath(root, "v1", "absent", cache_key("$base/g/1") * ".json")
+    _z_read_g(online, base)
+    write(joinpath(arr, "1"), _z_encode([7.0, 8.0]))
+    @test _z_read_g(offline, base) == [5.0, 6.0, 0.0, 0.0]     # as recorded
+    @test _z_read_g(online, base) == [5.0, 6.0, 7.0, 8.0]      # asks the store again
+    @test !isfile(marker)                                      # a download replaces it
+    @test _z_read_g(offline, base) == [5.0, 6.0, 7.0, 8.0]
+
+    rm(joinpath(arr, "1"))                                     # lost again
+    @test _z_read_g(online, base) == [5.0, 6.0, 0.0, 0.0]
+    @test isfile(marker)
+    @test _z_read_g(offline, base) == [5.0, 6.0, 0.0, 0.0]     # the old blob was dropped
+end
+
 @testset "zarr: per-call select on a non-store reader is a clear error" begin
     cache = Cache(LocalStore(joinpath(ZCORPUS, "cache")); offline = true)
     pw = const_provider(cache, "file:///dev/null"; format = "csv")

@@ -66,7 +66,7 @@ from .errors import (
 )
 from .esm import EsmTemplate, EsmTemplateError, esm_template_names, expand_esm_template
 from .esm_source import EsmSourceError, provider_from_esm, source_from_esm
-from .manifest import Manifest, parse_rfc3339, utc_now_rfc3339
+from .manifest import AbsentMarker, Manifest, parse_rfc3339, utc_now_rfc3339
 from .native import NativeDataset, NativeField
 from .prefetch import EpochSample, PrefetchGroup, Sample
 from .provider import (
@@ -123,6 +123,7 @@ __all__ = [
     # config
     "CACHE_FORMAT_VERSION",
     "REVALIDATE_FILE_ENV",
+    "AbsentMarker",
     "AuthError",
     # auth
     "AuthRegistry",

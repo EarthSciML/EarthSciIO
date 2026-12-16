@@ -234,6 +234,11 @@ interface Store:
     get_meta(key: string) -> Manifest | None
     put_meta(key: string, manifest: Manifest) -> void
     lock(key: string) -> Lock                      # advisory; scope = one blob fetch
+    # absence markers (cache-format.md §3.1); optional — a store without them
+    # records nothing, and an offline read of a sparse chunk then raises CacheMiss
+    get_absent(key: string) -> AbsentMarker | None
+    put_absent(key: string, marker: AbsentMarker) -> void   # also drops blob + manifest
+    remove_absent(key: string) -> void
 ```
 
 | name | status | notes |

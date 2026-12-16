@@ -12,6 +12,19 @@ end
 Base.showerror(io::IO, e::CacheMiss) =
     print(io, "CacheMiss: no cached blob for resolved_url=", e.url, " (key=", e.key, ")")
 
+"""Raised when the source DEFINITIVELY reports that the object does not exist —
+HTTP 404/410, or no such file for `file://` — or, offline, when an absence marker
+records that it did (spec/cache-format.md §3.1). Every other failure (a timeout,
+a 5xx, a 403, a path that cannot be read) is a different error, because there
+existence is unknown. A store-backed Zarr read turns this, and only this, into
+`fill_value` for a chunk."""
+struct SourceNotFound <: Exception
+    url::String
+    reason::String
+end
+Base.showerror(io::IO, e::SourceNotFound) =
+    print(io, "SourceNotFound: ", e.url, " (", e.reason, ")")
+
 """Raised when a blob's bytes do not match its manifest `sha256_content`."""
 struct IntegrityError <: Exception
     url::String
@@ -390,7 +403,8 @@ function fetch_blob(
         c::Cache, resolved_url::AbstractString;
         source_loader = nothing, auth_realm = nothing,
         ttl::Union{Real, Nothing} = nothing, revalidate::Bool = false,
-        store_read::Bool = false, mirrors = String[]
+        store_read::Bool = false, mirrors = String[],
+        record_absence::Bool = false
     )
     key = cache_key(resolved_url)
     bp = get_blob(c.store, key)
@@ -403,6 +417,16 @@ function fetch_blob(
     end
 
     if c.offline
+        # The source said "not found" when the cache was warmed; offline that
+        # recorded answer stands in for it (spec/cache-format.md §3.1).
+        if !present && record_absence
+            m = get_absent(c.store, key)
+            m !== nothing && m.url == resolved_url && throw(
+                SourceNotFound(
+                    String(resolved_url), "recorded absent at $(m.recorded_at) ($(m.reason))"
+                )
+            )
+        end
         throw(CacheMiss(resolved_url, key))
     end
 
@@ -412,7 +436,7 @@ function fetch_blob(
     # appears under the lock means a peer filled it: reuse it).
     return _locked_fetch(
         c, resolved_url, key, source_loader, auth_realm, present,
-        store_read, ttl, revalidate, mirror_urls
+        store_read, ttl, revalidate, mirror_urls, record_absence
     )
 end
 
@@ -480,7 +504,7 @@ end
 function _locked_fetch(
         c::Cache, url, key, source_loader, auth_realm, want_revalidate,
         store_read::Bool = false, ttl = nothing,
-        revalidate::Bool = false, mirrors = String[]
+        revalidate::Bool = false, mirrors = String[], record_absence::Bool = false
     )
     return lock_key(c.store, key) do
         # Re-check under the lock. When filling a miss, a blob that appeared
@@ -514,9 +538,18 @@ function _locked_fetch(
             (etag = meta.etag, last_modified = meta.last_modified) : NamedTuple()
         staged = staging_path(c.store)
         try
-            res = _fetch_candidates(
-                c, String(url), mirrors, staged, conditional, auth_realm, store_read
-            )
+            res = try
+                _fetch_candidates(
+                    c, String(url), mirrors, staged, conditional, auth_realm, store_read
+                )
+            catch err
+                # Every candidate said "not found": record it for a caller to
+                # which that is an answer (spec/cache-format.md §3.1).
+                record_absence && err isa SourceNotFound && put_absent!(
+                    c.store, key, AbsentMarker(String(url), rfc3339_utc(), err.reason)
+                )
+                rethrow()
+            end
 
             if res.status == :not_modified
                 bp2 = get_blob(c.store, key)
@@ -530,6 +563,7 @@ function _locked_fetch(
             sha = bytes2hex(open(sha256, staged))
             nbytes = filesize(staged)
             committed = put_blob!(c.store, key, staged; ext = url_ext(url))
+            remove_absent!(c.store, key)   # a download always wins over an absence
             manifest = Manifest(
                 String(url), res.etag, res.last_modified, sha,
                 nbytes, rfc3339_utc(),
@@ -569,6 +603,11 @@ function _fetch_candidates(c::Cache, url::String, mirrors, staged, conditional, 
         end
     end
     detail = join(("$u: $(sprint(showerror, e))" for (u, e) in errs), "; ")
+    # Only when EVERY candidate definitively reported absence is the object
+    # absent; one that merely failed might well have had it.
+    all(e isa SourceNotFound for (_, e) in errs) && throw(
+        SourceNotFound(url, join(("$u: $(e.reason)" for (u, e) in errs), "; "))
+    )
     error("all $(length(candidates)) candidate URLs failed for $url ($detail)")
 end
 

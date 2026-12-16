@@ -6,6 +6,7 @@
 //!   v1/                                  # cache-format version
 //!     blobs/<key[:2]>/<key>.<ext>        # the downloaded file
 //!     meta/<key>.json                    # the manifest
+//!     absent/<key>.json                  # an absence marker (§3.1)
 //!     locks/<key>.lock                   # per-blob advisory lock
 //!     tmp/<uuid>.part                    # atomic-rename staging
 //! ```
@@ -17,7 +18,7 @@ use fs2::FileExt;
 
 use super::{BlobLock, StagingFile, Store};
 use crate::error::{Error, Result};
-use crate::manifest::Manifest;
+use crate::manifest::{AbsentMarker, Manifest};
 
 /// Cache-format version directory. Bumping it invalidates the whole cache by
 /// changing one path segment (`spec/cache-format.md` §2).
@@ -69,6 +70,12 @@ impl LocalStore {
         self.meta_dir().join(format!("{key}.json"))
     }
 
+    fn absent_path(&self, key: &str) -> PathBuf {
+        self.version_dir()
+            .join("absent")
+            .join(format!("{key}.json"))
+    }
+
     fn lock_path(&self, key: &str) -> PathBuf {
         self.version_dir().join("locks").join(format!("{key}.lock"))
     }
@@ -99,6 +106,35 @@ impl LocalStore {
 
 fn create_dir_all(path: &Path) -> Result<()> {
     fs::create_dir_all(path).map_err(|e| Error::io(Some(path.to_path_buf()), e))
+}
+
+/// Write `bytes` to `dst` atomically: stage in the same directory, then rename,
+/// so a reader never sees a torn JSON document.
+fn write_atomic(dst: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = dst.parent().expect("a cache path has a parent");
+    create_dir_all(dir)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".meta-")
+        .suffix(".json.part")
+        .tempfile_in(dir)
+        .map_err(|e| Error::io(Some(dir.to_path_buf()), e))?;
+    use std::io::Write as _;
+    tmp.write_all(bytes)
+        .map_err(|e| Error::io(Some(tmp.path().to_path_buf()), e))?;
+    tmp.flush()
+        .map_err(|e| Error::io(Some(tmp.path().to_path_buf()), e))?;
+    tmp.persist(dst)
+        .map_err(|e| Error::io(Some(dst.to_path_buf()), e.error))?;
+    Ok(())
+}
+
+/// Remove `path`, treating "already gone" as success.
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::io(Some(path.to_path_buf()), e)),
+    }
 }
 
 impl Store for LocalStore {
@@ -143,25 +179,7 @@ impl Store for LocalStore {
     }
 
     fn put_meta(&self, key: &str, manifest: &Manifest) -> Result<()> {
-        let dir = self.meta_dir();
-        create_dir_all(&dir)?;
-        let bytes = manifest.to_json_bytes()?;
-        // Stage in the same dir, then atomic-rename so a reader never sees a
-        // torn manifest.
-        let mut tmp = tempfile::Builder::new()
-            .prefix(".meta-")
-            .suffix(".json.part")
-            .tempfile_in(&dir)
-            .map_err(|e| Error::io(Some(dir.clone()), e))?;
-        use std::io::Write as _;
-        tmp.write_all(&bytes)
-            .map_err(|e| Error::io(Some(tmp.path().to_path_buf()), e))?;
-        tmp.flush()
-            .map_err(|e| Error::io(Some(tmp.path().to_path_buf()), e))?;
-        let dst = self.meta_path(key);
-        tmp.persist(&dst)
-            .map_err(|e| Error::io(Some(dst.clone()), e.error))?;
-        Ok(())
+        write_atomic(&self.meta_path(key), &manifest.to_json_bytes()?)
     }
 
     fn new_staging(&self) -> Result<StagingFile> {
@@ -187,6 +205,28 @@ impl Store for LocalStore {
             .persist(&dst)
             .map_err(|e| Error::io(Some(dst.clone()), e.error))?;
         Ok(dst)
+    }
+
+    fn get_absent(&self, key: &str) -> Result<Option<AbsentMarker>> {
+        let path = self.absent_path(key);
+        match fs::read(&path) {
+            Ok(data) => Ok(Some(AbsentMarker::from_json_bytes(&data)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::io(Some(path), e)),
+        }
+    }
+
+    fn put_absent(&self, key: &str, marker: &AbsentMarker) -> Result<()> {
+        write_atomic(&self.absent_path(key), &marker.to_json_bytes()?)?;
+        // The source says the object is gone: no copy of it may be served later.
+        while let Some(blob) = self.find_blob(key) {
+            remove_if_present(&blob)?;
+        }
+        remove_if_present(&self.meta_path(key))
+    }
+
+    fn remove_absent(&self, key: &str) -> Result<()> {
+        remove_if_present(&self.absent_path(key))
     }
 
     fn lock(&self, key: &str) -> Result<BlobLock> {

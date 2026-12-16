@@ -15,6 +15,7 @@ invalidates the whole cache by changing one path segment:
 
     <root>/v1/blobs/<key[:2]>/<key>.<ext>   the downloaded blob
     <root>/v1/meta/<key>.json               the manifest
+    <root>/v1/absent/<key>.json             an absence marker (§3.1)
     <root>/v1/locks/<key>.lock              per-blob advisory lock
     <root>/v1/tmp/<uuid>.part               atomic-rename staging
 """
@@ -28,6 +29,7 @@ store_name(::LocalStore) = "local"
 _vroot(s::LocalStore) = joinpath(s.root, CACHE_VERSION)
 _blobdir(s::LocalStore, k) = joinpath(_vroot(s), "blobs", k[1:2])
 _metapath(s::LocalStore, k) = joinpath(_vroot(s), "meta", string(k, ".json"))
+_absentpath(s::LocalStore, k) = joinpath(_vroot(s), "absent", string(k, ".json"))
 _lockpath(s::LocalStore, k) = joinpath(_vroot(s), "locks", string(k, ".lock"))
 _tmpdir(s::LocalStore) = joinpath(_vroot(s), "tmp")
 
@@ -74,6 +76,28 @@ get_meta(s::LocalStore, key::AbstractString) = read_manifest(_metapath(s, key))
 function put_meta!(s::LocalStore, key::AbstractString, m::Manifest)
     return write_manifest(_metapath(s, key), m)
 end
+
+# Absence markers (spec/cache-format.md §3.1). A store without them (the
+# fallbacks below) records nothing, so an offline read of a sparse chunk stays a
+# cache miss.
+get_absent(::Store, ::AbstractString) = nothing
+put_absent!(::Store, ::AbstractString, ::AbsentMarker) = nothing
+remove_absent!(::Store, ::AbstractString) = nothing
+
+get_absent(s::LocalStore, key::AbstractString) = read_absent(_absentpath(s, key))
+
+# Record the source's "not found", and drop the key's blob and manifest: no copy
+# of an object the source says is gone may be served later.
+function put_absent!(s::LocalStore, key::AbstractString, m::AbsentMarker)
+    write_absent(_absentpath(s, key), m)
+    while (bp = get_blob(s, key)) !== nothing
+        rm(bp; force = true)
+    end
+    rm(_metapath(s, key); force = true)
+    return nothing
+end
+
+remove_absent!(s::LocalStore, key::AbstractString) = rm(_absentpath(s, key); force = true)
 
 # Crash recovery: `mkpidlock`'s default `stale_age=0` disables staleness detection,
 # so a lock left by a CRASHED / SIGKILLed holder (never released) blocks every

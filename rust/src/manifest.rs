@@ -76,6 +76,54 @@ impl Manifest {
     }
 }
 
+/// Absence-marker schema tag (`spec/cache-format.md` §3.1).
+pub const ABSENT_SCHEMA: &str = "earthsciio/absent/v1";
+
+/// `absent/<key>.json` (`spec/cache-format.md` §3.1): the source
+/// authoritatively reported `url` absent (HTTP 404/410, or no such file) at
+/// `recorded_at`. Read offline by store-backed Zarr reads, which turn it into
+/// `fill_value`. Same serialization as a [`Manifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AbsentMarker {
+    /// How the absence was reported (e.g. `HTTP 404`); diagnostic only.
+    pub reason: String,
+    /// RFC 3339 UTC timestamp the absence was observed.
+    pub recorded_at: String,
+    /// Marker schema tag.
+    pub schema: String,
+    /// The resolved canonical URL reported absent; its sha256 is the key.
+    pub url: String,
+}
+
+impl AbsentMarker {
+    /// A marker for `url`, observed now.
+    pub fn new(url: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            recorded_at: crate::clock::now_rfc3339(),
+            schema: ABSENT_SCHEMA.to_string(),
+            url: url.into(),
+        }
+    }
+
+    /// Serialize like a manifest: 2-space pretty JSON, trailing newline.
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
+        let mut s = serde_json::to_string_pretty(self).map_err(|e| Error::Manifest {
+            detail: e.to_string(),
+        })?;
+        s.push('\n');
+        Ok(s.into_bytes())
+    }
+
+    /// Parse a marker from JSON bytes.
+    pub fn from_json_bytes(data: &[u8]) -> Result<AbsentMarker> {
+        serde_json::from_slice(data).map_err(|e| Error::Manifest {
+            detail: e.to_string(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

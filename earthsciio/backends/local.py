@@ -32,7 +32,7 @@ import uuid
 import warnings
 
 from ..config import CACHE_FORMAT_VERSION, resolve_cache_root
-from ..manifest import Manifest
+from ..manifest import AbsentMarker, Manifest
 
 try:
     import fcntl  # POSIX advisory locks
@@ -99,6 +99,7 @@ class LocalStore:
         self.version_dir = self.root / version
         self.blobs_dir = self.version_dir / "blobs"
         self.meta_dir = self.version_dir / "meta"
+        self.absent_dir = self.version_dir / "absent"
         self.locks_dir = self.version_dir / "locks"
         self.tmp_dir = self.version_dir / "tmp"
 
@@ -111,6 +112,9 @@ class LocalStore:
 
     def _meta_path(self, key: str) -> pathlib.Path:
         return self.meta_dir / f"{key}.json"
+
+    def _absent_path(self, key: str) -> pathlib.Path:
+        return self.absent_dir / f"{key}.json"
 
     def _lock_path(self, key: str) -> pathlib.Path:
         return self.locks_dir / f"{key}.lock"
@@ -165,6 +169,29 @@ class LocalStore:
         staged = self.staging_path("json")
         staged.write_text(manifest.to_json())
         os.replace(os.fspath(staged), os.fspath(path))
+
+    # -- absence markers (spec/cache-format.md §3.1) -------------------------
+    def get_absent(self, key: str) -> AbsentMarker | None:
+        path = self._absent_path(key)
+        if not path.is_file():
+            return None
+        return AbsentMarker.from_json(path.read_text())
+
+    def put_absent(self, key: str, marker: AbsentMarker) -> None:
+        """Record that the source reported the object absent, and drop the key's
+        blob and manifest: no copy of an object the source says is gone may be
+        served later."""
+        self.absent_dir.mkdir(parents=True, exist_ok=True)
+        staged = self.staging_path("json")
+        staged.write_text(marker.to_json())
+        os.replace(os.fspath(staged), os.fspath(self._absent_path(key)))
+        d = self._blob_dir(key)
+        for old in d.glob(f"{key}*") if d.is_dir() else ():
+            old.unlink(missing_ok=True)
+        self._meta_path(key).unlink(missing_ok=True)
+
+    def remove_absent(self, key: str) -> None:
+        self._absent_path(key).unlink(missing_ok=True)
 
     # -- staging + lock -----------------------------------------------------
     def staging_path(self, ext: str = "part") -> pathlib.Path:

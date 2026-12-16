@@ -159,7 +159,13 @@ impl CacheStorage {
     /// [`supports_get_partial`](ReadableStorageTraits::supports_get_partial)).
     fn fetch_whole(&self, key: &StoreKey) -> Result<Option<Bytes>, StorageError> {
         let url = format!("{}/{}", self.base, key.as_str());
-        match self.cache.fetch(&FetchRequest::new(&url)) {
+        // Absence markers (`spec/cache-format.md` §3.1): a chunk the store
+        // reports absent while online is recorded, so that offline it still
+        // reads as absent (`fill_value`) instead of as a miss.
+        match self
+            .cache
+            .fetch(&FetchRequest::new(&url).record_absence(true))
+        {
             Ok(blob) => {
                 let data = std::fs::read(&blob.path).map_err(|e| {
                     StorageError::Other(format!(

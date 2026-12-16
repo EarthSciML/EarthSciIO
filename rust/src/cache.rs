@@ -32,7 +32,7 @@ use crate::clock::now_rfc3339;
 use crate::datadir;
 use crate::error::{Error, Result};
 use crate::key::{cache_key, sha256_file};
-use crate::manifest::{Manifest, MANIFEST_SCHEMA};
+use crate::manifest::{AbsentMarker, Manifest, MANIFEST_SCHEMA};
 use crate::offline;
 use crate::store::{LocalStore, StagingFile, Store, StoreRegistry};
 use crate::transport::{
@@ -69,6 +69,12 @@ pub struct FetchRequest<'a> {
     /// Failover mirror URLs, tried in order after the primary. They share the
     /// **same** cache identity — the key/manifest record the canonical URL.
     pub mirrors: &'a [&'a str],
+    /// Opt into absence markers (`spec/cache-format.md` §3.1), for a
+    /// store-backed reader to which "not found" is an answer (a Zarr chunk
+    /// never written): online, a definitive absence from every source is
+    /// recorded; offline, a recorded absence is [`Error::NotFound`] instead of
+    /// [`Error::CacheMiss`].
+    pub record_absence: bool,
 }
 
 impl<'a> FetchRequest<'a> {
@@ -102,6 +108,11 @@ impl<'a> FetchRequest<'a> {
     /// Set failover mirror URLs.
     pub fn mirrors(mut self, mirrors: &'a [&'a str]) -> Self {
         self.mirrors = mirrors;
+        self
+    }
+    /// Opt into absence markers (see [`FetchRequest::record_absence`]).
+    pub fn record_absence(mut self, record: bool) -> Self {
+        self.record_absence = record;
         self
     }
 }
@@ -146,7 +157,7 @@ impl Cache {
     pub fn fetch(&self, req: &FetchRequest) -> Result<CachedBlob> {
         let key = cache_key(req.resolved_url);
         if self.offline {
-            self.read_offline(&key, req.resolved_url)
+            self.read_offline(&key, req.resolved_url, req.record_absence)
         } else {
             self.fetch_online(&key, req)
         }
@@ -155,19 +166,32 @@ impl Cache {
     /// Convenience: a plain offline read of a resolved URL.
     pub fn get_offline(&self, resolved_url: &str) -> Result<CachedBlob> {
         let key = cache_key(resolved_url);
-        self.read_offline(&key, resolved_url)
+        self.read_offline(&key, resolved_url, false)
     }
 
     // --- offline ------------------------------------------------------------
 
-    fn read_offline(&self, key: &str, url: &str) -> Result<CachedBlob> {
-        let path = self
-            .store
-            .get_blob_hinted(key, &ext_from_url(url))
-            .ok_or_else(|| Error::CacheMiss {
+    fn read_offline(&self, key: &str, url: &str, record_absence: bool) -> Result<CachedBlob> {
+        let Some(path) = self.store.get_blob_hinted(key, &ext_from_url(url)) else {
+            // The source said "not found" when the cache was warmed; offline
+            // that recorded answer stands in for it (`spec/cache-format.md`
+            // §3.1). Without one, a miss is a miss.
+            if record_absence {
+                if let Some(marker) = self.store.get_absent(key)?.filter(|m| m.url == url) {
+                    return Err(Error::NotFound {
+                        url: url.to_string(),
+                        detail: format!(
+                            "recorded absent at {} ({})",
+                            marker.recorded_at, marker.reason
+                        ),
+                    });
+                }
+            }
+            return Err(Error::CacheMiss {
                 url: url.to_string(),
                 key: key.to_string(),
-            })?;
+            });
+        };
         // A valid entry has a manifest too; treat an entry missing its manifest
         // as a miss rather than returning a blob with no provenance.
         let manifest = self.store.get_meta(key)?.ok_or_else(|| Error::CacheMiss {
@@ -197,7 +221,18 @@ impl Cache {
         if let Some(hit) = self.try_hit(key, req)? {
             return Ok(hit);
         }
-        self.download_locked(key, req)
+        let fetched = self.download_locked(key, req);
+        if let Err(e) = &fetched {
+            if req.record_absence && e.is_not_found() {
+                let reason = match e {
+                    Error::AllMirrorsFailed { detail, .. } => detail.clone(),
+                    other => other.to_string(),
+                };
+                self.store
+                    .put_absent(key, &AbsentMarker::new(req.resolved_url, reason))?;
+            }
+        }
+        fetched
     }
 
     /// Return the cached blob only if the validation ladder says `Hit`.
@@ -408,6 +443,8 @@ impl Cache {
 
                 let ext = ext_from_url(chosen_url);
                 let path = self.store.commit_blob(key, staging, &ext)?;
+                // A download always wins over an earlier recorded absence.
+                self.store.remove_absent(key)?;
                 let manifest = Manifest {
                     auth_realm: req.auth_realm.map(str::to_string),
                     bytes,

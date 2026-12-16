@@ -49,6 +49,7 @@ $EARTHSCIDATADIR/
   v1/                                       # cache-format version (this spec)
     blobs/<key[:2]>/<key>.<ext>             # the downloaded file
     meta/<key>.json                         # the manifest (§3)
+    absent/<key>.json                       # an absence marker (§3.1)
     locks/<key>.lock                        # per-blob advisory lock (§6)
     tmp/<uuid>.part                         # atomic-rename staging (§6)
 ```
@@ -90,6 +91,77 @@ The manifest maps the bead's required fields directly:
 Credentials are **never** written to the manifest (only the realm name). The
 `.esm` contract carries no cache/auth/checksum fields — those are runtime-only
 and owned here, consistent with the ESS schema's stated intent.
+
+### 3.1 Absence markers — `absent/<key>.json`
+
+A Zarr store encodes a chunk that was never written by **not having the
+object**: the source answers "not found" and the reader fills the region with
+`fill_value`. Online that answer comes from the source. Offline it cannot,
+and a plain cache miss says only that the object was never cached, not that the
+store lacks it — so a miss must stay a read failure (esm-spec §8.2.1). An
+absence marker is how the cache remembers the source's answer, so that a store
+read online once can be read offline afterwards, sparse chunks included.
+
+Schema: [`schemas/absent.schema.json`](schemas/absent.schema.json). Written
+sorted-keys, indent 2, trailing newline, like a manifest:
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `schema` | `"earthsciio/absent/v1"` | **yes** | marker schema tag |
+| `url` | string | **yes** | the resolved (canonical) URL the source reported absent; its sha256 is `key` |
+| `recorded_at` | RFC 3339 UTC | **yes** | when the absence was observed |
+| `reason` | string | **yes** | how it was reported, e.g. `HTTP 404`, `no such file` (diagnostic only) |
+
+**Only a request that asks for markers reads or writes them.** The store-backed
+Zarr reader asks, for every object it fetches (metadata and chunks alike); no
+other reader does, so a missing whole file is never turned into anything but the
+error it was before. The per-track spelling: Python
+`Cache.fetch(..., record_absence=True)`, Julia
+`fetch_blob(c, url; record_absence = true)`, Rust
+`FetchRequest::new(url).record_absence(true)`.
+
+**Written** online, under the key's lock, when **every** candidate (the canonical
+URL and each mirror) answered with a definitive absence — HTTP 404 or 410, or no
+such file for `file://`. Any other failure (a timeout, a 5xx, a 403, a path that
+cannot be read) leaves existence unknown and writes nothing. Recording a marker
+**deletes the key's blob and manifest**: the source has just said the object is
+gone, so no copy of it may be served later, offline or not. The fetch then fails
+with the definitive-absence error exactly as it would have without the marker.
+
+**Removed** whenever a blob is committed for the key: a download always wins over
+an earlier absence.
+
+**Read** only offline. An offline fetch that asks for markers and finds no blob
+for the key consults `absent/<key>.json`; if it is present and its `url` equals
+the requested URL, the fetch fails with the track's **definitive-absence error**
+(Python `FetchError` with `not_found` true, Julia `SourceNotFound`, Rust
+`Error::NotFound`) — the same error the source's own "not found" produces online,
+which the Zarr reader turns into `fill_value`. With neither a blob nor a marker
+the fetch raises `CacheMiss`, as every offline miss does. A blob, when present,
+is served and the marker is not consulted.
+
+**Validity.** A marker is the absence counterpart of a data entry and goes stale
+the same way: the source may later write the object. It is handled as a data
+entry is:
+
+- **Online it is never trusted.** Every online fetch asks the source again,
+  whatever the marker says, so an object written since is downloaded and
+  replaces the marker, and one still absent refreshes it. (A `file://` data
+  entry is rechecked against its source online, §4.1; a marker has no bytes to
+  compare, so the recheck *is* the fetch.)
+- **Offline it is served as recorded**, without a freshness check — exactly as
+  a stale-but-present blob is (offline-mode.md §3). A run that needs objects
+  written since the cache was warmed must read online once.
+
+**Invalidation by hand** deletes `absent/<key>.json` together with the blob and
+manifest (§4).
+
+**Upgrading.** Markers are additive within `v1`; no format bump. A cache written
+by an implementation that predates them has none, so an offline read of a sparse
+chunk it never cached raises `CacheMiss` until the store has been read once
+online by an implementation that records them. An older implementation reading
+a newer cache never looks in `absent/`, so to it a key that has only a marker is
+an ordinary miss.
 
 ---
 
@@ -137,7 +209,7 @@ and there is no transport left to re-ingest with.
 - **Invalidation**: bump `v1/` to invalidate everything; delete a single blob on
   hash mismatch; a `cache clear [--loader X] [--before T]` utility (core-track).
   One entry is invalidated by hand by deleting **both** its `blobs/<key>[.ext]`
-  and its `meta/<key>.json`. Deleting only the manifest is NOT enough: a
+  and its `meta/<key>.json` (and its `absent/<key>.json`, if any — §3.1). Deleting only the manifest is NOT enough: a
   manifest-less blob is a miss in Rust and Python but is served on presence
   alone in Julia (§4.1), so the entry would survive in one track and not the
   others. `key` is `sha256` of the resolved URL, so

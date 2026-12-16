@@ -54,6 +54,39 @@ function write_manifest(path::AbstractString, m::Manifest)
     return path
 end
 
+# --- absence marker (spec/cache-format.md §3.1) -------------------------------
+
+const ABSENT_SCHEMA = "earthsciio/absent/v1"
+
+"""`absent/<key>.json` (spec/cache-format.md §3.1): the source authoritatively
+reported `url` absent (HTTP 404/410, or no such file) at `recorded_at`. Read
+offline by store-backed Zarr reads, which turn it into `fill_value`."""
+struct AbsentMarker
+    url::String
+    recorded_at::String
+    reason::String
+end
+
+"""Atomically write `m` to `path`, like a manifest."""
+function write_absent(path::AbstractString, m::AbsentMarker)
+    mkpath(dirname(path))
+    tmp = string(path, ".", uuid4(), ".tmp")
+    d = Dict{String, Any}(
+        "schema" => ABSENT_SCHEMA, "url" => m.url,
+        "recorded_at" => m.recorded_at, "reason" => m.reason,
+    )
+    write(tmp, JSON.json(d; pretty = true))
+    Base.Filesystem.rename(tmp, path)
+    return path
+end
+
+"""Read `absent/<key>.json` into an [`AbsentMarker`], or `nothing` if absent."""
+function read_absent(path::AbstractString)::Union{AbsentMarker, Nothing}
+    isfile(path) || return nothing
+    d = JSON.parsefile(path)
+    return AbsentMarker(String(d["url"]), String(d["recorded_at"]), String(get(d, "reason", "")))
+end
+
 """Read `meta/<key>.json` into a [`Manifest`], or `nothing` if absent."""
 function read_manifest(path::AbstractString)::Union{Manifest, Nothing}
     isfile(path) || return nothing

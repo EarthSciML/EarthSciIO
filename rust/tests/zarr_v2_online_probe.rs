@@ -258,3 +258,78 @@ fn an_offline_chunk_miss_is_a_read_failure() {
     let err = read_all(offline, &base).expect_err("an offline chunk miss must not be filled");
     assert!(err.to_string().contains("field/1.0"), "error: {err}");
 }
+
+// --------------------------------------------------------------------------- //
+// Absence markers (`spec/cache-format.md` §3.1).
+// --------------------------------------------------------------------------- //
+
+fn offline_cache(tmp: &Path) -> Arc<Cache> {
+    Arc::new(
+        Cache::builder()
+            .data_dir(tmp.join("cache"))
+            .offline(true)
+            .build()
+            .expect("cache builds"),
+    )
+}
+
+fn marker_path(tmp: &Path, url: &str) -> std::path::PathBuf {
+    tmp.join("cache/v1/absent")
+        .join(format!("{}.json", earthsciio::cache_key(url)))
+}
+
+/// A chunk the store reports absent while online is recorded, so a sparse
+/// store warmed online reads offline with `fill_value` there.
+#[test]
+fn a_sparse_store_warmed_online_reads_offline() {
+    let tmp = tempfile::tempdir().expect("tmpdir");
+    let base = fixture(tmp.path());
+    fs::remove_file(tmp.path().join("mini.zarr/field/1.0")).unwrap();
+    let want = vec![
+        0.0, 1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 20.0, 21.0, 22.0, 23.0,
+    ];
+    assert_eq!(read_all(online_cache(tmp.path()), &base).unwrap(), want);
+
+    let marker = marker_path(tmp.path(), &format!("{base}/field/1.0"));
+    let doc: serde_json::Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    assert_eq!(doc["schema"], "earthsciio/absent/v1");
+    assert_eq!(doc["url"], format!("{base}/field/1.0"));
+
+    fs::remove_dir_all(tmp.path().join("mini.zarr")).unwrap(); // offline never asks
+    assert_eq!(read_all(offline_cache(tmp.path()), &base).unwrap(), want);
+}
+
+/// Offline a marker is served as recorded, as a stale blob is; online it is
+/// never trusted, so a chunk written since is read and replaces it. And a
+/// cached chunk the store has since lost becomes a marker, its blob dropped.
+#[test]
+fn a_stale_marker_is_handled_like_a_stale_data_entry() {
+    let tmp = tempfile::tempdir().expect("tmpdir");
+    let base = fixture(tmp.path());
+    let chunk = tmp.path().join("mini.zarr/field/1.0");
+    let bytes = fs::read(&chunk).unwrap();
+    fs::remove_file(&chunk).unwrap();
+    let sparse = vec![
+        0.0, 1.0, 2.0, 3.0, 0.0, 0.0, 0.0, 0.0, 20.0, 21.0, 22.0, 23.0,
+    ];
+    let full = vec![
+        0.0, 1.0, 2.0, 3.0, 10.0, 11.0, 12.0, 13.0, 20.0, 21.0, 22.0, 23.0,
+    ];
+    let marker = marker_path(tmp.path(), &format!("{base}/field/1.0"));
+
+    assert_eq!(read_all(online_cache(tmp.path()), &base).unwrap(), sparse);
+    fs::write(&chunk, &bytes).unwrap(); // the store writes the chunk later
+    assert_eq!(read_all(offline_cache(tmp.path()), &base).unwrap(), sparse);
+    assert_eq!(read_all(online_cache(tmp.path()), &base).unwrap(), full);
+    assert!(!marker.exists(), "a download replaces the marker");
+    assert_eq!(read_all(offline_cache(tmp.path()), &base).unwrap(), full);
+
+    fs::remove_file(&chunk).unwrap(); // and loses it again
+    assert_eq!(read_all(online_cache(tmp.path()), &base).unwrap(), sparse);
+    assert!(marker.exists());
+    assert_eq!(
+        read_all(offline_cache(tmp.path()), &base).unwrap(),
+        sparse,
+        "the old blob was dropped"
+    );
+}

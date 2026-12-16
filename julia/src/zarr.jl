@@ -410,18 +410,37 @@ end
 # whole blob. It buys a SHORTER whole-call timeout budget: a scan issues hundreds
 # of these, and a pathological source must not be able to sit on one small chunk
 # for the whole-blob budget (2 h) before erroring (transport.jl).
+#
+# Every store object also opts into absence markers (spec/cache-format.md §3.1):
+# an object the store reports absent while online is recorded, so that offline
+# it still reads as absent instead of as a miss.
 function _fetch_bytes(cache::Cache, url::AbstractString)
-    entry = fetch_blob(cache, url; store_read = true)
+    entry = fetch_blob(cache, url; store_read = true, record_absence = true)
     return read(entry.path)
 end
 
-# An optional METADATA object (`.zattrs`): offline, one the cache does not hold
-# reads as absent. Never used for a chunk — see `_read_v2_chunks`.
+# A CHUNK or SHARD: `nothing` only when the store authoritatively reports it
+# absent (`SourceNotFound` — HTTP 404/410, no such file, or a recorded absence
+# offline), which is how a Zarr store encodes one never written; its cells keep
+# `fill_value`. Every other failure — an offline cache miss in particular, which
+# says only that the object was never cached — is a read failure and is raised
+# (esm-spec §8.2.1).
+function _fetch_chunk_bytes(cache::Cache, url::AbstractString)
+    try
+        return _fetch_bytes(cache, url)
+    catch e
+        e isa SourceNotFound && return nothing
+        rethrow()
+    end
+end
+
+# An optional METADATA object (`.zattrs`): absent, or (offline) never cached,
+# reads as `nothing`. Never used for a chunk — see `_fetch_chunk_bytes`.
 function _fetch_bytes_optional(cache::Cache, url::AbstractString)
     try
         return _fetch_bytes(cache, url)
     catch e
-        e isa CacheMiss && return nothing
+        (e isa CacheMiss || e isa SourceNotFound) && return nothing
         rethrow()
     end
 end
@@ -429,7 +448,8 @@ end
 # Probe fetch: returns bytes or `nothing` on ANY fetch failure (a missing object).
 # Used only to detect v3 `zarr.json` vs v2 `.zarray` — a missing object is not an
 # error there, it's the other layout (or absence). Distinct from
-# `_fetch_bytes_optional`, which is for optional metadata (only swallows `CacheMiss`).
+# `_fetch_bytes_optional`, which is for optional metadata (swallows only `CacheMiss`
+# and `SourceNotFound`).
 function _probe_bytes(cache::Cache, url::AbstractString)
     try
         return _fetch_bytes(cache, url)
@@ -711,13 +731,8 @@ function _read_v2_chunks(cache::Cache, base::AbstractString, a::_ZarrArray, sel_
     data = _alloc_out(sel_indices, meta)
     for ck in _needed_chunks(sel_indices, meta.chunks)
         url = "$base/$arr/" * _chunk_key(ck, meta.dim_sep)
-        # A chunk that cannot be fetched is a read failure, raised — never
-        # `fill_value`. An offline cache miss in particular says only that the
-        # chunk was never cached, not that the store left it unwritten, and
-        # filling it would hand the consumer values it cannot tell from data
-        # (esm-spec §8.2.1). (This track has no definitive-absence signal from
-        # its transports, so an absent v2 chunk object is an error online too.)
-        raw = _fetch_bytes(cache, url)
+        raw = _fetch_chunk_bytes(cache, url)
+        raw === nothing && continue       # store-reported absent -> keep fill_value
         carr = _chunk_array(meta, _decompress(meta, raw))
         _scatter_chunk!(data, carr, posmap, ck, OT)
         # `raw`/`carr` are dead here: this chunk is reclaimable before the next fetch.
@@ -751,7 +766,9 @@ function _read_v3_chunks(cache::Cache, base::AbstractString, a::_ZarrArray, sel_
     data = _alloc_out(sel_indices, im)
     for (sc, inners) in by_shard
         skey = join((string(sc[d]) for d in 1:ndim), m.sep)
-        shardbytes = Vector{UInt8}(_fetch_bytes(cache, "$base/$arr/c/$skey"))
+        raw = _fetch_chunk_bytes(cache, "$base/$arr/c/$skey")
+        raw === nothing && continue       # store-reported absent shard -> fill_value
+        shardbytes = Vector{UInt8}(raw)
         offsets, nb = _shard_index(m, shardbytes)
         for ic in inners
             lc = ntuple(d -> ic[d] % m.ips[d], ndim)       # local coord within shard

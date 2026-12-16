@@ -223,6 +223,10 @@ function fetch!(
             :downloaded, _header(resp, "etag"),
             _header(resp, "last-modified"), filesize(dest)
         )
+    elseif resp.status in (404, 410)
+        # A definitive absence, distinct from every other failure (a store-backed
+        # read turns it into "object absent"; spec/cache-format.md §3.1).
+        throw(SourceNotFound(String(url), "HTTP $(resp.status)"))
     else
         error("http transport: GET $url returned HTTP status $(resp.status)")
     end
@@ -249,7 +253,13 @@ function fetch!(
         store_read::Bool = false
     )   # a local copy has no timeout to bound
     src = file_url_to_path(url)
-    isfile(src) || error("file transport: source not found: $src (from $url)")
+    # Only "no such file" (or something that is not a regular file) is a
+    # definitive absence; a path that cannot be examined (no permission, a path
+    # component that is not a directory) is a read failure of unknown outcome.
+    _, verdict = _stat_source(src)
+    verdict === SOURCE_MISSING && throw(SourceNotFound(String(url), "no such file"))
+    verdict === SOURCE_UNKNOWN &&
+        error("file transport: cannot read source $src (from $url)")
     cp(src, dest; force = true)
     return FetchResult(:downloaded, nothing, nothing, filesize(dest))
 end

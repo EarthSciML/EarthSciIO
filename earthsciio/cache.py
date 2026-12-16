@@ -47,7 +47,7 @@ from .auth import coerce_auth
 from .cachekey import cache_key, sha256_file
 from .config import resolve_offline, resolve_revalidate_file
 from .errors import CacheMiss, FetchError, IntegrityError, TransportError
-from .manifest import Manifest, utc_now_rfc3339
+from .manifest import AbsentMarker, Manifest, utc_now_rfc3339
 from .registry import store_registry, transport_registry
 from .transport import NOT_MODIFIED, ext_from_url, file_url_to_path, scheme_of
 
@@ -160,6 +160,7 @@ class Cache:
         temporal: validate.Temporal | None = None,
         expected_checksum: str | None = None,
         mirrors: Sequence[str] = (),
+        record_absence: bool = False,
     ) -> CacheEntry:
         """Return a :class:`CacheEntry` for ``resolved_url``, fetching if needed.
 
@@ -169,11 +170,18 @@ class Cache:
         (:mod:`earthsciio.validate`). Raises :class:`CacheMiss` offline on a
         miss, :class:`FetchError` when every candidate fails, or
         :class:`IntegrityError` on a checksum/size mismatch.
+
+        ``record_absence`` opts into absence markers (``spec/cache-format.md``
+        §3.1), for a store-backed reader to which "not found" is an answer (a
+        Zarr chunk never written): online, a definitive absence from every
+        candidate is recorded; offline, a recorded absence raises the same
+        definitive-absence :class:`FetchError` (``not_found`` true) instead of
+        :class:`CacheMiss`.
         """
         key = cache_key(resolved_url)
 
         if self.offline:
-            return self._read_offline(resolved_url, key)
+            return self._read_offline(resolved_url, key, record_absence)
 
         # 1. Hit without a lock (atomic rename makes this safe).
         hit = self._try_hit(resolved_url, key, temporal, expected_checksum)
@@ -185,19 +193,52 @@ class Cache:
             hit = self._try_hit(resolved_url, key, temporal, expected_checksum)
             if hit is not None:
                 return hit
-            return self._download(
-                resolved_url,
-                key,
-                source_loader,
-                auth_realm,
-                expected_checksum,
-                list(mirrors),
-            )
+            try:
+                return self._download(
+                    resolved_url,
+                    key,
+                    source_loader,
+                    auth_realm,
+                    expected_checksum,
+                    list(mirrors),
+                )
+            except FetchError as exc:
+                if record_absence and exc.not_found:
+                    self._record_absent(resolved_url, key, exc)
+                raise
+
+    # ------------------------------------------------------- absence markers
+    def _record_absent(self, resolved_url: str, key: str, exc: FetchError) -> None:
+        put = getattr(self.store, "put_absent", None)
+        if put is None:  # a store without markers records nothing (§3.1)
+            return
+        reasons = sorted({_absence_reason(c) for c in exc.causes})
+        put(key, AbsentMarker(resolved_url, utc_now_rfc3339(), "; ".join(reasons)))
+
+    def _recorded_absence(self, resolved_url: str, key: str) -> AbsentMarker | None:
+        get = getattr(self.store, "get_absent", None)
+        marker = get(key) if get is not None else None
+        return marker if marker is not None and marker.url == resolved_url else None
 
     # --------------------------------------------------------------- offline
-    def _read_offline(self, resolved_url: str, key: str) -> CacheEntry:
+    def _read_offline(
+        self, resolved_url: str, key: str, record_absence: bool = False
+    ) -> CacheEntry:
         blob = self.store.get_blob(key)
         if blob is None:
+            marker = self._recorded_absence(resolved_url, key) if record_absence else None
+            if marker is not None:
+                # The source said "not found" when the cache was warmed; offline
+                # that recorded answer stands in for it (spec/cache-format.md §3.1).
+                raise FetchError(
+                    resolved_url,
+                    causes=[
+                        TransportError(
+                            f"recorded absent at {marker.recorded_at} ({marker.reason})",
+                            not_found=True,
+                        )
+                    ],
+                )
             raise CacheMiss(resolved_url, key)
         manifest = self.store.get_meta(key)
         if self.verify and manifest is not None:
@@ -364,6 +405,9 @@ class Cache:
             )
         ext = ext_from_url(resolved_url)
         blob = self.store.put_blob(key, staged, ext)
+        remove_absent = getattr(self.store, "remove_absent", None)
+        if remove_absent is not None:  # a download always wins over an absence
+            remove_absent(key)
         manifest = Manifest(
             url=resolved_url,  # canonical URL, never a mirror
             sha256_content=digest,
@@ -422,6 +466,11 @@ def local_source_path(resolved_url: str) -> str | None:
         return file_url_to_path(resolved_url)
     except ValueError:
         return None
+
+
+def _absence_reason(exc: BaseException) -> str:
+    status = getattr(exc, "status", None)
+    return f"HTTP {status}" if status is not None else "no such file"
 
 
 def _safe_unlink(path) -> None:

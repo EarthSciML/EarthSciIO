@@ -53,7 +53,7 @@ export Transport, Store, Reader, Writer
 export Cache, CacheEntry, fetch_blob, cache_key, datadir, is_offline
 export file_source_is_current, file_source_state, env_revalidate_file
 export Store, LocalStore, S3Store, make_store
-export Manifest, OutputManifest, TimeShardRecord
+export Manifest, AbsentMarker, OutputManifest, TimeShardRecord
 export write_output_manifest, read_output_manifest
 
 # write boundary (Zarr v3 sharded output) — the write mirror of the readers
@@ -104,7 +104,7 @@ export sample_at, DimWindow, select_form, with_window, sample_windows_at
 export PrefetchGroup, Sample, EpochSample, boundaries, start!, cancel!, stats
 
 # errors
-export CacheMiss, IntegrityError
+export CacheMiss, IntegrityError, SourceNotFound
 
 include("registries.jl")
 include("writer.jl")

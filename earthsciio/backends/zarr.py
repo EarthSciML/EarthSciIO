@@ -195,7 +195,10 @@ def _make_cache_store(cache: Any, base_url: str):
         def _raw(self, key: str) -> bytes | None:
             url = f"{self._base}/{key}"
             try:
-                entry = self._cache.fetch(url)
+                # Absence markers (spec/cache-format.md §3.1): a chunk the store
+                # reports absent while online is recorded, so that offline it
+                # still reads as absent (fill_value) instead of as a miss.
+                entry = self._cache.fetch(url, record_absence=True)
             except CacheMiss:
                 # Offline, a miss says the object was never cached, not that
                 # the store lacks it. For a METADATA probe that is harmless (an

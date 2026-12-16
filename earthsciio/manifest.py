@@ -71,6 +71,43 @@ class Manifest:
         return cls.from_dict(json.loads(text))
 
 
+ABSENT_SCHEMA_TAG = "earthsciio/absent/v1"
+
+
+@dataclass
+class AbsentMarker:
+    """In-memory view of ``absent/<key>.json`` (``spec/cache-format.md`` §3.1):
+    the source authoritatively reported ``url`` absent at ``recorded_at``.
+
+    Schema: ``spec/schemas/absent.schema.json``. Written like a manifest:
+    sorted keys, indent 2, trailing newline.
+    """
+
+    url: str
+    recorded_at: str
+    reason: str
+    schema: str = ABSENT_SCHEMA_TAG
+
+    def to_json(self) -> str:
+        obj = {
+            "schema": self.schema,
+            "url": self.url,
+            "recorded_at": self.recorded_at,
+            "reason": self.reason,
+        }
+        return json.dumps(obj, indent=2, sort_keys=True) + "\n"
+
+    @classmethod
+    def from_json(cls, text: str) -> AbsentMarker:
+        obj = json.loads(text)
+        return cls(
+            url=obj["url"],
+            recorded_at=obj["recorded_at"],
+            reason=obj.get("reason", ""),
+            schema=obj.get("schema", ABSENT_SCHEMA_TAG),
+        )
+
+
 def utc_now_rfc3339() -> str:
     """Current UTC instant as ``YYYY-MM-DDTHH:MM:SSZ`` (manifest ``fetched_at``)."""
     now = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0)

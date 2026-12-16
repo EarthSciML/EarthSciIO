@@ -147,7 +147,7 @@ end
     c = Cache(LocalStore(root); offline = false)
     @test read(fetch_blob(c, url).path) == b"present"
     rm(src)
-    @test_throws ErrorException fetch_blob(c, url)
+    @test_throws SourceNotFound fetch_blob(c, url)   # a definitive absence
 end
 
 @testset "rung 0: a deleted source DIRECTORY behind a warm entry is an error" begin
@@ -162,7 +162,7 @@ end
     c = Cache(LocalStore(root); offline = false)
     @test read(fetch_blob(c, url).path) == b"rates"
     rm(corpus; recursive = true)
-    @test_throws ErrorException fetch_blob(c, url)
+    @test_throws SourceNotFound fetch_blob(c, url)
 end
 
 # --- 5. remote entries are untouched -----------------------------------------
@@ -354,7 +354,8 @@ end
 
             chmod(corpus, 0o000)     # the closest a test gets to "not mounted"
             try
-                @test_throws Base.IOError fetch_blob(c, url)   # EACCES, raised
+                # EACCES: a read failure, and not a definitive absence
+                @test_throws ErrorException fetch_blob(c, url)
                 @test counter.n == 2     # re-ingested, and the transport failed
                 # Offline, the cache is the source of record by declaration.
                 off = Cache(LocalStore(root); offline = true)

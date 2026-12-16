@@ -602,10 +602,13 @@ byte-range machinery). Decode contract:
   local chunk that exists but cannot be read. An offline miss on a *metadata*
   object (`zarr.json`, `.zarray`, `.zattrs`, …) still reads as absent, since that
   is how the v3-then-v2 layout probe works and an array with no metadata at all
-  fails to open anyway. The Julia track has no definitive-absence signal from
-  its transports, so it raises for an absent v2 chunk object online as well; an
-  absent inner chunk recorded in a v3 shard index is authoritative and fills in
-  every track.
+  fails to open anyway. An absence the store reported while online is recorded
+  in the cache ([cache-format.md §3.1](cache-format.md)), so offline it fills
+  exactly as it did online; a chunk with neither cached bytes nor such a record
+  is a miss and raises. The definitive-absence signal is Python
+  `FetchError.not_found`, Julia `SourceNotFound`, Rust `Error::is_not_found`. An
+  absent inner chunk recorded in a v3 shard index, or an absent shard object, is
+  authoritative and fills in every track.
 - **Dims / coords** — dim names from `.zattrs` `_ARRAY_DIMENSIONS` (synthesized
   `dim_0…` if absent); **no coordinate arrays** are produced (like the CSV
   reader). `variables` is **required** (the store cannot be enumerated without a
