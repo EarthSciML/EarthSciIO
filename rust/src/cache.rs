@@ -224,12 +224,10 @@ impl Cache {
         let fetched = self.download_locked(key, req);
         if let Err(e) = &fetched {
             if req.record_absence && e.is_not_found() {
-                let reason = match e {
-                    Error::AllMirrorsFailed { detail, .. } => detail.clone(),
-                    other => other.to_string(),
-                };
-                self.store
-                    .put_absent(key, &AbsentMarker::new(req.resolved_url, reason))?;
+                self.store.put_absent(
+                    key,
+                    &AbsentMarker::new(req.resolved_url, "source reported absent"),
+                )?;
             }
         }
         fetched
@@ -267,9 +265,7 @@ impl Cache {
                         // be read: no permission, an unmounted filesystem)
                         // cannot vouch for the warm bytes, and serving them
                         // would hide a read failure behind data the consumer
-                        // cannot tell from a real read (esm-spec §8.2.1). With
-                        // mirrors the re-ingest tries them, conditionally when
-                        // the entry carries validators.
+                        // cannot tell from a real read (esm-spec §8.2.1).
                         if self.revalidator.state(&src, &manifest) != SourceState::Current {
                             return Ok(None);
                         }
@@ -311,8 +307,10 @@ impl Cache {
         use_validators: bool,
     ) -> Result<CachedBlob> {
         let prior = self.store.get_meta(key)?;
+        // With mirrors configured the manifest cannot tell us which candidate
+        // supplied the validators, so re-fetch unconditionally.
         let conditional = match &prior {
-            Some(m) if use_validators => Conditional {
+            Some(m) if use_validators && req.mirrors.is_empty() => Conditional {
                 etag: m.etag.clone(),
                 last_modified: m.last_modified.clone(),
             },

@@ -436,6 +436,29 @@ fn unreadable_source_is_a_read_failure() {
     assert_eq!(offline.unwrap(), body);
 }
 
+#[test]
+fn unreadable_source_with_memoized_digest_is_a_read_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("source.nc");
+    std::fs::write(&src, b"warm-corpus").unwrap();
+    set_mtime(&src, whole_second_now() - 60);
+    let url = format!("file://{}", src.display());
+    let counter = Arc::new(AtomicUsize::new(0));
+    let cache = counting_cache(&tmp.path().join("cache"), &counter);
+    assert_eq!(served(&cache, &url), b"warm-corpus");
+    assert_eq!(served(&cache, &url), b"warm-corpus"); // memoize the digest
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&src).is_ok() {
+        return; // running as root
+    }
+    let err = cache.fetch(&FetchRequest::new(&url)).unwrap_err();
+    assert!(!err.is_not_found(), "unreadable source: {err}");
+}
+
 /// The classification itself, on the three error shapes that matter.
 #[test]
 fn only_a_genuine_absence_reads_as_missing() {

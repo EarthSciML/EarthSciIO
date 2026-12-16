@@ -277,10 +277,7 @@ class Cache:
                     # cannot be read: no permission, an unmounted filesystem):
                     # the source cannot vouch for the warm bytes, and serving
                     # them would hide a read failure behind data the consumer
-                    # cannot tell from a real read (esm-spec §8.2.1). With
-                    # mirrors the re-ingest tries them, conditionally when the
-                    # entry carries validators, so a mirror that still serves
-                    # the same bytes answers 304 and the entry is kept.
+                    # cannot tell from a real read (esm-spec §8.2.1).
                     return None
         if self.verify:
             self._verify_blob(blob, manifest, key)
@@ -292,7 +289,9 @@ class Cache:
     ) -> CacheEntry:
         prior = self.store.get_meta(key)
         conditional = None
-        if prior is not None and (prior.etag or prior.last_modified):
+        # The manifest records only the canonical URL. With mirrors configured,
+        # we cannot know which candidate supplied these validators.
+        if not mirrors and prior is not None and (prior.etag or prior.last_modified):
             conditional = {"etag": prior.etag, "last_modified": prior.last_modified}
         # Resolve auth up front: a declared-but-unknown realm is fail-closed.
         resolver = self.auth.resolve(auth_realm)

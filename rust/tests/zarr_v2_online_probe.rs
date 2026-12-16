@@ -134,10 +134,11 @@ fn array_shape_reads_v2_metadata_online() {
 
 #[test]
 fn a_missing_local_file_classifies_as_not_found() {
-    let e = Error::io(
-        Some("/nowhere/at/all".into()),
-        std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"),
-    );
+    let tmp = tempfile::tempdir().unwrap();
+    let url = format!("file://{}/missing", tmp.path().display());
+    let e = online_cache(tmp.path())
+        .fetch(&earthsciio::FetchRequest::new(&url))
+        .unwrap_err();
     assert!(e.is_not_found());
 }
 
@@ -256,7 +257,12 @@ fn an_offline_chunk_miss_is_a_read_failure() {
     assert_eq!(fields["field"].shape, vec![2, 4]);
 
     let err = read_all(offline, &base).expect_err("an offline chunk miss must not be filled");
-    assert!(err.to_string().contains("field/1.0"), "error: {err}");
+    assert!(err.is_cache_miss(), "error: {err}");
+    let Error::CacheMiss { url, key } = err else {
+        panic!("expected a cache miss");
+    };
+    assert_eq!(url, format!("{base}/field/1.0"));
+    assert_eq!(key, earthsciio::cache_key(&url));
 }
 
 // --------------------------------------------------------------------------- //
@@ -297,6 +303,27 @@ fn a_sparse_store_warmed_online_reads_offline() {
 
     fs::remove_dir_all(tmp.path().join("mini.zarr")).unwrap(); // offline never asks
     assert_eq!(read_all(offline_cache(tmp.path()), &base).unwrap(), want);
+}
+
+#[test]
+fn failed_absence_publication_leaves_a_cache_miss() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fixture(tmp.path());
+    let url = format!("{base}/field/1.0");
+    let req = earthsciio::FetchRequest::new(&url).record_absence(true);
+    let online = online_cache(tmp.path());
+    online.fetch(&req).unwrap();
+    fs::remove_file(tmp.path().join("mini.zarr/field/1.0")).unwrap();
+
+    let marker = marker_path(tmp.path(), &url);
+    fs::create_dir_all(&marker).unwrap();
+    let err = online.fetch(&req).unwrap_err();
+    assert!(!err.is_not_found(), "marker publication failed: {err}");
+    fs::remove_dir(marker).unwrap();
+    assert!(offline_cache(tmp.path())
+        .fetch(&req)
+        .unwrap_err()
+        .is_cache_miss());
 }
 
 /// Offline a marker is served as recorded, as a stale blob is; online it is

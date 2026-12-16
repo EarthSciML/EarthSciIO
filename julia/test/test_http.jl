@@ -99,6 +99,25 @@ end
     end
 end
 
+@testset "failover fetches a mirror without another mirror's validator" begin
+    # Two independent origins can assign the same ETag to different bodies.
+    a, port_a, _ = _start_test_server(collect(b"from A"), "v1")
+    b, port_b, _ = _start_test_server(collect(b"from B"), "v1")
+    try
+        dir = mktempdir()
+        c = Cache(LocalStore(joinpath(dir, "cache")); offline = false)
+        canonical = "file://$(joinpath(dir, "missing.nc"))"
+        mirror_a, mirror_b = "http://127.0.0.1:$port_a/x.nc", "http://127.0.0.1:$port_b/x.nc"
+        mirrors = [mirror_a, mirror_b]
+        @test read(fetch_blob(c, canonical; mirrors = mirrors).path) == b"from A"
+        close(a)
+        @test read(fetch_blob(c, canonical; mirrors = mirrors).path) == b"from B"
+    finally
+        close(a)
+        close(b)
+    end
+end
+
 # Opt-in live smoke test (spec/offline-mode.md §4): never in CI. Set
 # EARTHSCI_LIVE=1 to actually hit the network and seed a fixture.
 if lowercase(get(ENV, "EARTHSCI_LIVE", "")) in ("1", "true", "yes")

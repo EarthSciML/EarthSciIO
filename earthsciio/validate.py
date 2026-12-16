@@ -260,6 +260,14 @@ class SourceRevalidator:
             and seen[0] == fingerprint
             and st.st_mtime_ns < seen[2] - self.RACY_MARGIN_NS
         ):
+            # The digest describes the bytes, but permissions can change
+            # without changing the fingerprint.
+            try:
+                open(source, "rb").close()
+            except FileNotFoundError:
+                return MISSING
+            except OSError:
+                return UNKNOWN
             return _verdict(seen[1], manifest)
         hashed_at = time.time_ns()
         try:

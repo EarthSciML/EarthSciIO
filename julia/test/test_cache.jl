@@ -101,6 +101,19 @@ end
     @test err.key == cache_key(url)
 end
 
+@testset "absence markers omit signed mirror URLs" begin
+    dir = mktempdir()
+    root = joinpath(dir, "cache")
+    canonical = "file://$(joinpath(dir, "missing.nc"))"
+    # A missing local filename that includes the query of a signed URL.
+    mirror = canonical * "?signature=synthetic-secret"
+    c = Cache(LocalStore(root); offline = false)
+    @test_throws SourceNotFound fetch_blob(c, canonical; mirrors = [mirror], record_absence = true)
+    marker = joinpath(root, "v1", "absent", cache_key(canonical) * ".json")
+    @test JSON.parsefile(marker)["url"] == canonical
+    @test !occursin("synthetic-secret", read(marker, String))
+end
+
 @testset "integrity: a tampered cached blob raises IntegrityError (verify=true)" begin
     src = string(tempname(), ".bin")
     write(src, b"the original bytes")

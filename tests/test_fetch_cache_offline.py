@@ -207,6 +207,33 @@ def test_all_mirrors_failing_raises_fetcherror(cache_root, tmp_path):
     assert dead2 in ei.value.attempts
 
 
+def test_mirror_failover_does_not_reuse_another_mirrors_validator(
+    cache_root, tmp_path, monkeypatch
+):
+    from earthsciio.backends.http import HttpTransport
+    from earthsciio.errors import TransportError
+    from earthsciio.transport import DOWNLOADED, NOT_MODIFIED, FetchResult
+
+    canonical = _file_url(tmp_path / "missing.nc")
+    mirror_a, mirror_b = "http://a.example/x.nc", "http://b.example/x.nc"
+    available = {mirror_a: b"newer", mirror_b: b"older"}
+
+    def fetch(self, url, dest, conditional, auth):
+        if url not in available:
+            raise TransportError("mirror unavailable")
+        if conditional and conditional.get("last_modified"):
+            return FetchResult(NOT_MODIFIED)
+        pathlib.Path(dest).write_bytes(available[url])
+        return FetchResult(DOWNLOADED, last_modified="Wed, 16 Dec 2026 12:00:00 GMT")
+
+    monkeypatch.setattr(HttpTransport, "fetch", fetch)
+    cache = Cache(root=cache_root)
+    mirrors = [mirror_a, mirror_b]
+    assert cache.fetch(canonical, mirrors=mirrors).path.read_bytes() == b"newer"
+    del available[mirror_a]
+    assert cache.fetch(canonical, mirrors=mirrors).path.read_bytes() == b"older"
+
+
 # --------------------------------------------------------------------------- #
 # The conformance corpus resolves offline (the campfire-C2 hermetic guarantee).
 # --------------------------------------------------------------------------- #

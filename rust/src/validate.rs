@@ -318,6 +318,12 @@ impl SourceRevalidator {
         }
         let mtime = meta.modified().ok();
         if let Some(sha) = self.remembered(source, meta.len(), mtime) {
+            // Permissions can change without changing the fingerprint.
+            match std::fs::File::open(source) {
+                Ok(_) => (),
+                Err(e) if e.kind() == ErrorKind::NotFound => return SourceState::Missing,
+                Err(_) => return SourceState::Unknown,
+            }
             return verdict(&sha, manifest);
         }
         let hashed_at = std::time::SystemTime::now();

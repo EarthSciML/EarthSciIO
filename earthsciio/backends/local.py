@@ -183,12 +183,16 @@ class LocalStore:
         served later."""
         self.absent_dir.mkdir(parents=True, exist_ok=True)
         staged = self.staging_path("json")
-        staged.write_text(marker.to_json())
-        os.replace(os.fspath(staged), os.fspath(self._absent_path(key)))
-        d = self._blob_dir(key)
-        for old in d.glob(f"{key}*") if d.is_dir() else ():
-            old.unlink(missing_ok=True)
-        self._meta_path(key).unlink(missing_ok=True)
+        try:
+            staged.write_text(marker.to_json())
+            d = self._blob_dir(key)
+            for old in d.glob(f"{key}*") if d.is_dir() else ():
+                old.unlink(missing_ok=True)
+            self._meta_path(key).unlink(missing_ok=True)
+            # A published marker must never coexist with the invalidated blob.
+            os.replace(os.fspath(staged), os.fspath(self._absent_path(key)))
+        finally:
+            staged.unlink(missing_ok=True)
 
     def remove_absent(self, key: str) -> None:
         self._absent_path(key).unlink(missing_ok=True)

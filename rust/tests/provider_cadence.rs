@@ -359,12 +359,6 @@ fn interp_bracket_variable_missing_from_the_successor_file_is_an_error() {
         corpus.join(&key[..2]).join(format!("{key}.nc"))
     };
     std::fs::copy(blob(ERA5_URL), tmp.path().join("f_00.nc")).unwrap();
-    // A file with a `time` axis and other variables (Q, TP), no `t2m`.
-    std::fs::copy(
-        blob("https://data.earthsci.dev/prefetch/geosfp-hourly.20240101_0000.nc"),
-        tmp.path().join("f_02.nc"),
-    )
-    .unwrap();
     let template = format!("file://{}/f_[hour].nc", tmp.path().display());
     let temporal = SourceTemporal::new(
         datetime!(2018-11-08 00:00:00 UTC),
@@ -380,14 +374,21 @@ fn interp_bracket_variable_missing_from_the_successor_file_is_an_error() {
             .build()
             .unwrap(),
     );
-    let provider = Provider::new(loader, cache, None).unwrap();
-    match provider.sample_at(datetime!(2018-11-08 01:00:00 UTC)) {
-        Err(err) => assert!(
-            err.to_string()
-                .contains("missing from the file of the bracket successor"),
-            "error: {err}"
-        ),
-        Ok(_) => panic!("a variable missing from the successor's file must be an error"),
+    // One successor has a time axis, the other contains only static fields.
+    for url in [
+        "https://data.earthsci.dev/prefetch/geosfp-hourly.20240101_0000.nc",
+        "https://data.earthsci.dev/openaq/stations/monitor-metadata.nc",
+    ] {
+        std::fs::copy(blob(url), tmp.path().join("f_02.nc")).unwrap();
+        let provider = Provider::new(loader.clone(), cache.clone(), None).unwrap();
+        match provider.sample_at(datetime!(2018-11-08 01:00:00 UTC)) {
+            Err(err) => assert!(
+                err.to_string()
+                    .contains("missing from the file of the bracket successor"),
+                "error for {url}: {err}"
+            ),
+            Ok(_) => panic!("a variable missing from the successor's file must be an error: {url}"),
+        }
     }
 }
 

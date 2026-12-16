@@ -217,12 +217,12 @@ impl Store for LocalStore {
     }
 
     fn put_absent(&self, key: &str, marker: &AbsentMarker) -> Result<()> {
-        write_atomic(&self.absent_path(key), &marker.to_json_bytes()?)?;
-        // The source says the object is gone: no copy of it may be served later.
+        // Invalidate the old entry before publishing the marker.
         while let Some(blob) = self.find_blob(key) {
             remove_if_present(&blob)?;
         }
-        remove_if_present(&self.meta_path(key))
+        remove_if_present(&self.meta_path(key))?;
+        write_atomic(&self.absent_path(key), &marker.to_json_bytes()?)
     }
 
     fn remove_absent(&self, key: &str) -> Result<()> {

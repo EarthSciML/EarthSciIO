@@ -253,13 +253,21 @@ function fetch!(
         store_read::Bool = false
     )   # a local copy has no timeout to bound
     src = file_url_to_path(url)
-    # Only "no such file" (or something that is not a regular file) is a
-    # definitive absence; a path that cannot be examined (no permission, a path
-    # component that is not a directory) is a read failure of unknown outcome.
-    _, verdict = _stat_source(src)
-    verdict === SOURCE_MISSING && throw(SourceNotFound(String(url), "no such file"))
-    verdict === SOURCE_UNKNOWN &&
-        error("file transport: cannot read source $src (from $url)")
+    st = try
+        info = stat(src)
+        if !ispath(info)
+            # Julia's stat can hide ENOTDIR. Opening with libuv retains the
+            # filesystem error, including for an obstruction above the parent.
+            close(Base.Filesystem.open(src, Base.Filesystem.JL_O_RDONLY))
+            info = stat(src)
+        end
+        info
+    catch err
+        err isa Base.IOError && err.code == Base.UV_ENOENT &&
+            throw(SourceNotFound(String(url), "no such file"))
+        rethrow()
+    end
+    isfile(st) || error("file transport: source is not a regular file: $src (from $url)")
     cp(src, dest; force = true)
     return FetchResult(:downloaded, nothing, nothing, filesize(dest))
 end

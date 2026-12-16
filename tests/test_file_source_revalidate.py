@@ -396,6 +396,25 @@ def test_unreadable_source_is_a_read_failure(cache_root, tmp_path):
         corpus.chmod(0o755)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a 0o000 file")
+def test_unreadable_source_with_memoized_digest_is_a_read_failure(cache_root, tmp_path):
+    src = tmp_path / "x.nc"
+    src.write_bytes(b"warm-corpus")
+    _set_mtime(src, _whole_second_now() - 60)
+    url = _file_url(src)
+    cache = Cache(root=cache_root)
+    assert cache.fetch(url).status == "downloaded"
+    assert cache.fetch(url).status == "hit"  # memoize the digest
+
+    src.chmod(0o000)
+    try:
+        with pytest.raises(FetchError) as excinfo:
+            cache.fetch(url)
+        assert not excinfo.value.not_found
+    finally:
+        src.chmod(0o644)
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root traverses a 0o000 directory")
 def test_only_a_genuine_absence_reads_as_missing(tmp_path):
     """The classification itself, on the three error shapes that matter."""

@@ -1499,7 +1499,29 @@ impl Provider {
             } else {
                 files.file(self, next_file_anchor, select)?
             };
-            if let Some(dim1) = self.file_time_dim(temporal, &file1)? {
+            let dim1 = self.file_time_dim(temporal, &file1)?;
+            if next_file_anchor != file0_anchor {
+                for (name, field) in &file0.variables {
+                    if !field.dims.iter().any(|d| d == dim0) {
+                        continue;
+                    }
+                    let has_record = file1
+                        .variables
+                        .get(name)
+                        .is_some_and(|f| dim1.is_some_and(|dim| f.dims.iter().any(|d| d == dim)));
+                    if !has_record {
+                        return Err(Error::Format {
+                            format: self.loader.format.clone(),
+                            detail: format!(
+                                "source '{}': variable {name:?} is missing from the file of the \
+                                 bracket successor or lacks its record dimension",
+                                self.loader.name
+                            ),
+                        });
+                    }
+                }
+            }
+            if let Some(dim1) = dim1 {
                 let r1 = file_record(
                     self.axis_memo.record_index(
                         &file1,
@@ -1538,18 +1560,8 @@ impl Provider {
         let mut variables = HashMap::with_capacity(file0.variables.len());
         for (name, field) in &file0.variables {
             let stacked = if field.dims.iter().any(|d| d == dim0) {
-                // A variable the successor's file lacks is missing data, not
-                // the floor record again.
-                let f1 = file1.variables.get(name).ok_or_else(|| Error::Format {
-                    format: self.loader.format.clone(),
-                    detail: format!(
-                        "source '{}': variable {name:?} is missing from the file of the \
-                         bracket successor",
-                        self.loader.name
-                    ),
-                })?;
                 let a = select_record(field, dim0, rec0)?;
-                let b = select_record(f1, dim1, rec1)?;
+                let b = select_record(&file1.variables[name], dim1, rec1)?;
                 stack_two_records(a, b, time_dim)?
             } else {
                 field.clone() // non-temporal variables pass through whole

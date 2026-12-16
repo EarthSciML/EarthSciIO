@@ -309,6 +309,36 @@ def test_a_transient_failure_records_no_marker(tmp_path, monkeypatch):
         _read_g(Cache(root=root, offline=True), base)
 
 
+def test_directory_at_chunk_key_is_a_read_failure(tmp_path):
+    from earthsciio import FetchError
+
+    store, base = _sparse_file_store(tmp_path)
+    (store / "1").mkdir()
+    root = tmp_path / "cache"
+    with pytest.raises(FetchError) as err:
+        _read_g(Cache(root=root), base)
+    assert not err.value.not_found
+    with pytest.raises(CacheMiss):
+        _read_g(Cache(root=root, offline=True), base)
+
+
+def test_failed_absence_publication_leaves_a_cache_miss(tmp_path):
+    store, base = _sparse_file_store(tmp_path)
+    root = tmp_path / "cache"
+    chunk = store / "1"
+    chunk.write_bytes(_encode_chunk(np.array([7.0, 8.0], dtype="<f8")))
+    online = Cache(root=root)
+    assert _read_g(online, base) == [5.0, 6.0, 7.0, 8.0]
+    chunk.unlink()
+
+    marker = root / "v1" / "absent" / f"{cache_key(base + '/g/1')}.json"
+    marker.mkdir(parents=True)
+    with pytest.raises(OSError):
+        _read_g(online, base)
+    with pytest.raises(CacheMiss):
+        _read_g(Cache(root=root, offline=True), base)
+
+
 @pytest.mark.skipif(__import__("os").geteuid() == 0, reason="root reads a 0o000 file")
 def test_unreadable_chunk_is_a_read_failure(tmp_path):
     """A chunk the store holds but this host cannot read has an unknown

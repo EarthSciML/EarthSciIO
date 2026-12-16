@@ -497,6 +497,40 @@ _z_read_g(cache, base) = vec(read_store(ZarrReader(), cache, base; variables = [
         [5.0, 6.0, 0.0, 0.0]
 end
 
+@testset "invalid local chunk paths are read failures" begin
+    dir = mktempdir()
+    arr, base = _z_sparse_file_store(dir)
+    root = joinpath(dir, "cache")
+    mkdir(joinpath(arr, "1"))
+    online = Cache(LocalStore(root); offline = false)
+    @test_throws ErrorException _z_read_g(online, base)
+    offline = Cache(LocalStore(root); offline = true)
+    @test_throws CacheMiss _z_read_g(offline, base)
+
+    # Obstruct a v3-style shard key above its immediate parent.
+    write(joinpath(arr, "c"), b"obstruction")
+    shard = "$base/g/c/0/0"
+    @test_throws Base.IOError fetch_blob(online, shard; record_absence = true)
+    @test_throws CacheMiss fetch_blob(offline, shard; record_absence = true)
+end
+
+@testset "failed absence publication leaves a cache miss" begin
+    dir = mktempdir()
+    arr, base = _z_sparse_file_store(dir)
+    root = joinpath(dir, "cache")
+    chunk = joinpath(arr, "1")
+    write(chunk, _z_encode([7.0, 8.0]))
+    online = Cache(LocalStore(root); offline = false)
+    @test _z_read_g(online, base) == [5.0, 6.0, 7.0, 8.0]
+    rm(chunk)
+
+    marker = joinpath(root, "v1", "absent", cache_key("$base/g/1") * ".json")
+    mkpath(marker)
+    # Older Julia versions fall back to cp when rename fails.
+    @test_throws Union{Base.IOError, ArgumentError} _z_read_g(online, base)
+    @test_throws CacheMiss _z_read_g(Cache(LocalStore(root); offline = true), base)
+end
+
 @testset "zarr: a sparse store warmed online reads offline (absence markers)" begin
     # The absent chunk is recorded while online (spec/cache-format.md §3.1), so
     # offline it still reads as fill_value instead of as a cache miss.

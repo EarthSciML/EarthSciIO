@@ -247,6 +247,13 @@ function source_state(rev::SourceRevalidator, source::AbstractString, m::Manifes
     if remembered !== nothing && remembered[1] == fingerprint[1] &&
             remembered[2] == fingerprint[2] &&
             fingerprint[2] < remembered[4] - SOURCE_RACY_MARGIN
+        # Permissions can change without changing the fingerprint.
+        try
+            close(open(source))
+        catch err
+            err isa InterruptException && rethrow()
+            return SOURCE_UNKNOWN
+        end
         return _source_verdict(remembered[3], m)
     end
     hashed_at = time()
@@ -532,9 +539,9 @@ function _locked_fetch(
         end
 
         meta = get_meta(c.store, key)
-        # Only send conditional-GET headers when there is a cached blob to fall
-        # back on; otherwise force a full GET.
-        conditional = (bp !== nothing && meta !== nothing) ?
+        # The manifest does not identify which candidate supplied validators.
+        # Force a full GET when there are mirrors or no cached blob.
+        conditional = (isempty(mirrors) && bp !== nothing && meta !== nothing) ?
             (etag = meta.etag, last_modified = meta.last_modified) : NamedTuple()
         staged = staging_path(c.store)
         try
@@ -545,9 +552,11 @@ function _locked_fetch(
             catch err
                 # Every candidate said "not found": record it for a caller to
                 # which that is an answer (spec/cache-format.md §3.1).
-                record_absence && err isa SourceNotFound && put_absent!(
-                    c.store, key, AbsentMarker(String(url), rfc3339_utc(), err.reason)
-                )
+                if record_absence && err isa SourceNotFound
+                    reason = err.reason in ("no such file", "HTTP 404", "HTTP 410") ?
+                        err.reason : "source reported absent"
+                    put_absent!(c.store, key, AbsentMarker(String(url), rfc3339_utc(), reason))
+                end
                 rethrow()
             end
 

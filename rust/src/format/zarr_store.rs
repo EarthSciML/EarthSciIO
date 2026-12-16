@@ -28,6 +28,7 @@ use zarrs::storage::byte_range::ByteRangeIterator;
 use zarrs::storage::{Bytes, MaybeBytesIterator, ReadableStorageTraits, StorageError, StoreKey};
 
 use crate::cache::{Cache, FetchRequest};
+use crate::error::Error;
 
 /// Drop a `"dimension_separator": null` field from a Zarr **v2** `.zarray` JSON
 /// document (a zarr-python/numcodecs quirk `zarrs` rejects). Returns the input
@@ -134,8 +135,8 @@ impl<S: ReadableStorageTraits> ReadableStorageTraits for SanitizedV2<S> {
 ///
 /// The store root is `base_url`; a Zarr `StoreKey` `k` is the object at
 /// `<base_url>/<k>`, fetched (and cached / integrity-checked / lock-coordinated)
-/// through `cache.fetch`. A cache **miss** maps to "key not present" (`Ok(None)`),
-/// exactly as a Zarr store reports an absent chunk/metadata object.
+/// through `cache.fetch`. A definitive absence maps to `Ok(None)`, as does
+/// an offline miss during metadata probing.
 ///
 /// The [`Cache`] is held as an `Arc` (not a borrow) because `zarrs`' `Array`
 /// requires `TStorage: 'static`.
@@ -204,6 +205,7 @@ impl CacheStorage {
             // A timeout, 5xx or unreadable file errors too — reporting absence
             // there would present a live store as empty.
             Err(e) if e.is_not_found() || (e.is_cache_miss() && is_metadata_key(key)) => Ok(None),
+            Err(e @ Error::CacheMiss { .. }) => Err(std::io::Error::other(e).into()),
             Err(e) => Err(StorageError::Other(format!(
                 "cache fetch of zarr object {url}: {e}"
             ))),

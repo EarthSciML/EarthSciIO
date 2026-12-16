@@ -42,8 +42,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
-use zarrs::array::Array;
+use zarrs::array::{Array, ArrayError, CodecError};
 use zarrs::plugin::{ExtensionName, ZarrVersion};
+use zarrs::storage::StorageError;
 
 use super::zarr_store::CacheStorage;
 use super::{ArrayData, AxisSelect, DType, NativeDataset, NativeField, Reader, Selection};
@@ -71,6 +72,24 @@ fn zarr_err(detail: impl Into<String>) -> Error {
         format: "zarr".to_string(),
         detail: detail.into(),
     }
+}
+
+fn chunk_read_error(err: ArrayError, chunk: &[usize], array: &str) -> Error {
+    // Sharded reads can carry the storage error through the codec layer.
+    if let ArrayError::StorageError(StorageError::IOError(io))
+    | ArrayError::CodecError(CodecError::StorageError(StorageError::IOError(io))) = &err
+    {
+        if let Some(Error::CacheMiss { url, key }) = io
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<Error>())
+        {
+            return Error::CacheMiss {
+                url: url.clone(),
+                key: key.clone(),
+            };
+        }
+    }
+    zarr_err(format!("decode chunk {chunk:?} of '{array}': {err}"))
 }
 
 /// How many chunk objects to have in flight at once per array read.
@@ -312,17 +331,13 @@ where
             if is_f32 {
                 let elems = array
                     .retrieve_array_subset::<Vec<f32>>(&subset)
-                    .map_err(|e| {
-                        zarr_err(format!("decode chunk {cid:?} of '{array_name}': {e}"))
-                    })?;
+                    .map_err(|e| chunk_read_error(e, cid, array_name))?;
                 let mut g = out.lock().expect("zarr scatter mutex poisoned");
                 scatter_chunk(&mut g, &elems, cid, &cshape, &owners);
             } else {
                 let elems = array
                     .retrieve_array_subset::<Vec<f64>>(&subset)
-                    .map_err(|e| {
-                        zarr_err(format!("decode chunk {cid:?} of '{array_name}': {e}"))
-                    })?;
+                    .map_err(|e| chunk_read_error(e, cid, array_name))?;
                 let mut g = out.lock().expect("zarr scatter mutex poisoned");
                 scatter_chunk(&mut g, &elems, cid, &cshape, &owners);
             }

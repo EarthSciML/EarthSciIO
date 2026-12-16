@@ -110,7 +110,7 @@ sorted-keys, indent 2, trailing newline, like a manifest:
 | `schema` | `"earthsciio/absent/v1"` | **yes** | marker schema tag |
 | `url` | string | **yes** | the resolved (canonical) URL the source reported absent; its sha256 is `key` |
 | `recorded_at` | RFC 3339 UTC | **yes** | when the absence was observed |
-| `reason` | string | **yes** | how it was reported, e.g. `HTTP 404`, `no such file` (diagnostic only) |
+| `reason` | string | **yes** | a bounded diagnostic such as `HTTP 404` or `no such file`, without candidate URLs |
 
 **Only a request that asks for markers reads or writes them.** The store-backed
 Zarr reader asks, for every object it fetches (metadata and chunks alike); no
@@ -124,9 +124,10 @@ error it was before. The per-track spelling: Python
 URL and each mirror) answered with a definitive absence — HTTP 404 or 410, or no
 such file for `file://`. Any other failure (a timeout, a 5xx, a 403, a path that
 cannot be read) leaves existence unknown and writes nothing. Recording a marker
-**deletes the key's blob and manifest**: the source has just said the object is
-gone, so no copy of it may be served later, offline or not. The fetch then fails
-with the definitive-absence error exactly as it would have without the marker.
+**deletes the key's blob and manifest** before publishing the marker. If the
+update stops between invalidation and publication, the key is an offline miss.
+The fetch then fails with the definitive-absence error exactly as it would have
+without the marker.
 
 **Removed** whenever a blob is committed for the key: a download always wins over
 an earlier absence.
@@ -181,8 +182,11 @@ decided in this order (first applicable wins):
 2. **Declared immutability** — a static loader (no `temporal`) or a closed past
    period (e.g. `file_period:P1D` for a past date) cannot change, so it is a hit
    with **no network access at all**. An implementation MUST NOT revalidate one.
-3. **Conditional GET** — if `etag`/`last_modified` are stored, revalidate with
-   `If-None-Match` / `If-Modified-Since`; `304 Not Modified` ⇒ valid, reuse.
+3. **Revalidation** — if `etag`/`last_modified` are stored, revalidate with
+   `If-None-Match` / `If-Modified-Since`. A `304 Not Modified` validates the
+   cached blob for reuse. When mirrors are configured, fetch unconditionally
+   because the manifest records only the canonical URL and cannot identify the
+   candidate that supplied the validators.
 4. **TTL from `temporal`** — a current/incomplete period ⇒ short TTL.
 
 Rules 2 and 3 were previously the other way round, on the reasoning that
@@ -256,12 +260,8 @@ Two consequences, both deliberate:
   ([offline-mode.md](offline-mode.md)), where rung 0 does not run and the cache
   is the source of record by declaration, not by accident.
 - **A `file://` canonical with mirrors configured** whose file is `missing` or
-  `unknown` re-ingests through the mirrors on every read. The re-ingest is
-  conditional when the entry carries validators (§4 rule 3), so a mirror that
-  still serves the same bytes answers `304` and the entry is kept; a mirror
-  without validators is downloaded again. The manifest records the canonical URL
-  whichever candidate served the bytes (§3), so nothing short of a fresh read can
-  say whether those bytes are still what a source holds.
+  `unknown` re-ingests through the mirrors on every read using unconditional
+  requests (§4 rule 3).
 
 All three tracks apply this rule.
 

@@ -7,7 +7,7 @@
 // readers, none of which exist on wasm32 (see the crate's module docs).
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -300,6 +300,100 @@ fn mirror_failover_falls_through_to_a_working_source() {
         matches!(err, earthsciio::Error::AllMirrorsFailed { .. }),
         "got {err}"
     );
+}
+
+#[test]
+fn failover_fetches_a_mirror_without_another_mirrors_validator() {
+    // Independent origins can use the same ETag for different bodies.
+    let mirror_a = serve_once(
+        b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 6\r\nConnection: close\r\n\r\nfrom A",
+        || {},
+    );
+    let b = spawn_mock_server(b"from B".to_vec(), "\"v1\"");
+    let mirror_b = format!("http://127.0.0.1:{}/x.nc", b.port);
+    let tmp = tempfile::tempdir().unwrap();
+    let canonical = format!("file://{}/missing.nc", tmp.path().display());
+    let cache = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(false)
+        .build()
+        .unwrap();
+    let mirrors = [mirror_a.as_str(), mirror_b.as_str()];
+    let request = FetchRequest::new(&canonical).mirrors(&mirrors);
+    let first = cache.fetch(&request).unwrap();
+    assert_eq!(std::fs::read(first.path).unwrap(), b"from A");
+    let second = cache.fetch(&request).unwrap();
+    assert_eq!(std::fs::read(second.path).unwrap(), b"from B");
+}
+
+fn serve_once(reply: &'static [u8], before_reply: impl FnOnce() + Send + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = BufReader::new(&mut stream);
+        let mut line = String::new();
+        while request.read_line(&mut line).unwrap() != 0 && line != "\r\n" {
+            line.clear();
+        }
+        before_reply();
+        stream.write_all(reply).unwrap();
+    });
+    format!("http://{addr}/x.nc")
+}
+
+#[test]
+fn missing_staging_directory_does_not_record_source_absence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let staging = tmp.path().join("v1/tmp");
+    let url = serve_once(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx",
+        move || {
+            std::fs::remove_dir_all(staging).unwrap();
+        },
+    );
+    let cache = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(false)
+        .build()
+        .unwrap();
+    let request = FetchRequest::new(&url).record_absence(true);
+    let err = cache.fetch(&request).unwrap_err();
+    assert!(!tmp.path().join("v1/tmp").exists());
+    assert!(!err.is_not_found(), "the origin returned 200: {err}");
+    assert!(cache
+        .store()
+        .get_absent(&cache_key(&url))
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn absence_markers_omit_signed_mirror_urls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let canonical = format!("file://{}/missing.nc", tmp.path().display());
+    let url = serve_once(
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+        || {},
+    );
+    let mirror = format!("{url}?signature=synthetic-secret");
+    let cache = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(false)
+        .build()
+        .unwrap();
+    let mirrors = [mirror.as_str()];
+    let request = FetchRequest::new(&canonical)
+        .mirrors(&mirrors)
+        .record_absence(true);
+    assert!(cache.fetch(&request).unwrap_err().is_not_found());
+    let marker = cache
+        .store()
+        .get_absent(&cache_key(&canonical))
+        .unwrap()
+        .unwrap();
+    assert_eq!(marker.url, canonical);
+    assert!(!marker.reason.contains("synthetic-secret"));
 }
 
 // --- auth seam through the http transport -----------------------------------

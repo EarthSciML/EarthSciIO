@@ -355,7 +355,7 @@ end
             chmod(corpus, 0o000)     # the closest a test gets to "not mounted"
             try
                 # EACCES: a read failure, and not a definitive absence
-                @test_throws ErrorException fetch_blob(c, url)
+                @test_throws Base.IOError fetch_blob(c, url)
                 @test counter.n == 2     # re-ingested, and the transport failed
                 # Offline, the cache is the source of record by declaration.
                 off = Cache(LocalStore(root); offline = true)
@@ -439,6 +439,27 @@ function _set_mtime(path, seconds)
         Base.Filesystem.futime(fh, Float64(seconds), Float64(seconds))
     finally
         close(fh)
+    end
+end
+
+@testset "an unreadable source with a memoized digest is a read failure" begin
+    if !_can_be_locked_out()
+        @test_skip "needs a POSIX unprivileged user to make a file unreadable"
+    else
+        dir = mktempdir()
+        src = joinpath(dir, "source.nc")
+        write(src, b"warm-corpus")
+        _set_mtime(src, _whole_second_now() - 60)
+        url = "file://$src"
+        c = Cache(LocalStore(joinpath(dir, "cache")); offline = false)
+        @test fetch_blob(c, url).status == :downloaded
+        @test fetch_blob(c, url).status == :hit  # memoize the digest
+        chmod(src, 0o000)
+        try
+            @test_throws Base.IOError fetch_blob(c, url)
+        finally
+            chmod(src, 0o644)
+        end
     end
 end
 

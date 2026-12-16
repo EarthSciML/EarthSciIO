@@ -89,11 +89,12 @@ get_absent(s::LocalStore, key::AbstractString) = read_absent(_absentpath(s, key)
 # Record the source's "not found", and drop the key's blob and manifest: no copy
 # of an object the source says is gone may be served later.
 function put_absent!(s::LocalStore, key::AbstractString, m::AbsentMarker)
-    write_absent(_absentpath(s, key), m)
+    # Invalidate the old entry before publishing the marker.
     while (bp = get_blob(s, key)) !== nothing
         rm(bp; force = true)
     end
     rm(_metapath(s, key); force = true)
+    write_absent(_absentpath(s, key), m)
     return nothing
 end
 

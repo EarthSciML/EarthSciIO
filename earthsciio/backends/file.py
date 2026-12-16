@@ -41,23 +41,22 @@ class FileTransport:
         auth: Any | None = None,
     ) -> FetchResult:
         src = file_url_to_path(resolved_url)
-        # Only "no such file" (or something that is not a regular file) is a
-        # definitive absence. A path that cannot be examined (no permission, a
-        # path component that is not a directory, an I/O error) is a read
-        # failure of unknown outcome: a probing consumer such as a zarr store
-        # must not read it as "absent" and fill the chunk (esm-spec §8.2.1).
+        # Only "no such file" is a definitive absence. Errors examining the
+        # path must propagate so sparse readers do not fill the chunk.
         try:
             st = os.stat(src)
-        except FileNotFoundError:
-            st = None
+        except FileNotFoundError as exc:
+            raise TransportError(
+                f"file transport: source not found: {src} (from {resolved_url})",
+                not_found=True,
+            ) from exc
         except OSError as exc:
             raise TransportError(
                 f"file transport: cannot read source {src} (from {resolved_url}): {exc}"
             ) from exc
-        if st is None or not stat.S_ISREG(st.st_mode):
+        if not stat.S_ISREG(st.st_mode):
             raise TransportError(
-                f"file transport: source not found: {src} (from {resolved_url})",
-                not_found=True,
+                f"file transport: source is not a regular file: {src} (from {resolved_url})"
             )
         try:
             shutil.copyfile(src, os.fspath(dest))
