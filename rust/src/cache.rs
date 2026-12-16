@@ -223,30 +223,20 @@ impl Cache {
                 // (EarthSciML/EarthSciAST#293).
                 if self.revalidate_file_sources {
                     if let Some(src) = local_source_path(req.resolved_url) {
-                        match self.revalidator.state(&src, &manifest) {
-                            // Provably the file we ingested. Serve it.
-                            SourceState::Current => {}
-                            // A different file at the same path. Re-ingest —
-                            // this is the whole point of the rung.
-                            SourceState::Replaced => return Ok(None),
-                            // Nothing at the path. Re-ingest so the transport
-                            // raises the real absence: absent must not read as
-                            // a stale hit. UNLESS mirrors were supplied — then
-                            // the blob may well have come from one of them (the
-                            // manifest records the canonical URL either way,
-                            // `commit_result`), and re-ingesting would mean a
-                            // fresh mirror download on every single read, for
-                            // ever, with no hit in between. Serving the warm
-                            // entry is the lesser of those.
-                            SourceState::Missing if req.mirrors.is_empty() => return Ok(None),
-                            SourceState::Missing => {}
-                            // We could not read the path at all — no
-                            // permission, an unmounted filesystem. That is not
-                            // evidence the bytes changed, so rung 0 abstains
-                            // and the ladder's verdict stands. Warming a cache
-                            // where the corpus is visible and reading it where
-                            // it is not must not be a hard failure.
-                            SourceState::Unknown => {}
+                        // Serve the warm entry only when the source is
+                        // provably the file we ingested. Every other verdict
+                        // re-ingests, so the transport (or a mirror) does the
+                        // real read: `Replaced` is a different file at the same
+                        // path (the whole point of the rung); `Missing` and
+                        // `Unknown` (nothing at the path, or a path that cannot
+                        // be read: no permission, an unmounted filesystem)
+                        // cannot vouch for the warm bytes, and serving them
+                        // would hide a read failure behind data the consumer
+                        // cannot tell from a real read (esm-spec §8.2.1). With
+                        // mirrors the re-ingest tries them, conditionally when
+                        // the entry carries validators.
+                        if self.revalidator.state(&src, &manifest) != SourceState::Current {
+                            return Ok(None);
                         }
                     }
                 }
@@ -488,9 +478,9 @@ fn scheme_of(url: &str) -> Result<&str> {
 /// claims to be. The usual `nei2016` shape has it the other way round anyway: a
 /// remote canonical with a `file://${EARTHSCIDATADIR}` mirror, which this
 /// declines and leaves to the ladder. When the canonical IS the `file://` URL
-/// and mirrors are configured, a missing canonical is not proof of anything
-/// about the blob (a mirror may have served it), so `try_hit` abstains there
-/// rather than re-download from the mirror on every read.
+/// and it is missing or unreadable, `try_hit` re-ingests, mirrors or not: a warm
+/// entry is served only while its source is provably current
+/// (`spec/cache-format.md` §4.1).
 fn local_source_path(url: &str) -> Option<PathBuf> {
     if !scheme_of(url).is_ok_and(|s| s.eq_ignore_ascii_case("file")) {
         return None;

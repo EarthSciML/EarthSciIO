@@ -176,13 +176,13 @@ class Cache:
             return self._read_offline(resolved_url, key)
 
         # 1. Hit without a lock (atomic rename makes this safe).
-        hit = self._try_hit(resolved_url, key, temporal, expected_checksum, mirrors)
+        hit = self._try_hit(resolved_url, key, temporal, expected_checksum)
         if hit is not None:
             return hit
 
         # 2. Lock, re-check, download.
         with self.store.lock(key):
-            hit = self._try_hit(resolved_url, key, temporal, expected_checksum, mirrors)
+            hit = self._try_hit(resolved_url, key, temporal, expected_checksum)
             if hit is not None:
                 return hit
             return self._download(
@@ -205,9 +205,7 @@ class Cache:
         return CacheEntry(key, blob, manifest, HIT)
 
     # ------------------------------------------------------------- hit check
-    def _try_hit(
-        self, resolved_url, key, temporal, expected_checksum, mirrors=()
-    ) -> CacheEntry | None:
+    def _try_hit(self, resolved_url, key, temporal, expected_checksum) -> CacheEntry | None:
         blob = self.store.get_blob(key)
         if blob is None:
             return None
@@ -226,28 +224,23 @@ class Cache:
             source = local_source_path(resolved_url)
             if source is not None:
                 state = self._revalidator.state(source, manifest)
-                if state == validate.REPLACED:
-                    # A different file at the same path. Re-ingest — this is the
-                    # whole point of the rung.
+                if state != validate.CURRENT:
+                    # Serve the warm entry only when the source is provably
+                    # the file we ingested. Otherwise re-ingest, so the
+                    # transport (or a mirror) does the real read:
+                    #
+                    # REPLACED: a different file at the same path — re-ingesting
+                    # it is the whole point of the rung.
+                    #
+                    # MISSING or UNKNOWN (nothing at the path, or a path that
+                    # cannot be read: no permission, an unmounted filesystem):
+                    # the source cannot vouch for the warm bytes, and serving
+                    # them would hide a read failure behind data the consumer
+                    # cannot tell from a real read (esm-spec §8.2.1). With
+                    # mirrors the re-ingest tries them, conditionally when the
+                    # entry carries validators, so a mirror that still serves
+                    # the same bytes answers 304 and the entry is kept.
                     return None
-                if state == validate.MISSING and not mirrors:
-                    # Nothing at the path. Re-ingest so the transport raises the
-                    # real absence: absent must not read as a stale hit.
-                    return None
-                # state is CURRENT (provably the file we ingested), MISSING with
-                # mirrors, or UNKNOWN — all served.
-                #
-                # MISSING with mirrors: the blob may well have come from one of
-                # them, since the manifest records the canonical URL whichever
-                # candidate served it (``_commit``). Re-ingesting would mean a
-                # fresh mirror download on every single read, for ever, with no
-                # hit in between; serving the warm entry is the lesser of those.
-                #
-                # UNKNOWN: the path could not be read at all — no permission, an
-                # unmounted filesystem. That is not evidence the bytes changed,
-                # so rung 0 abstains and the ladder's verdict stands. Warming a
-                # cache where the corpus is visible and reading it where it is
-                # not must not be a hard failure.
         if self.verify:
             self._verify_blob(blob, manifest, key)
         return CacheEntry(key, blob, manifest, HIT)
@@ -419,9 +412,9 @@ def local_source_path(resolved_url: str) -> str | None:
     claims to be. The usual ``nei2016`` shape is the other way round anyway: a
     remote canonical with a ``file://${EARTHSCIDATADIR}`` mirror, which this
     declines and leaves to the ladder. When the canonical IS the ``file://`` URL
-    and mirrors are configured, a missing canonical is not proof of anything
-    about the blob (a mirror may have served it), so :meth:`Cache._try_hit`
-    abstains there rather than re-download from the mirror on every read.
+    and it is missing or unreadable, :meth:`Cache._try_hit` re-ingests, mirrors
+    or not: a warm entry is served only while its source is provably current
+    (``spec/cache-format.md`` §4.1).
     """
     try:
         if scheme_of(resolved_url) != "file":

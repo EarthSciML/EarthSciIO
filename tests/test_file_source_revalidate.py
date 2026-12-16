@@ -361,20 +361,19 @@ def test_file_source_is_current_table(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# 7. a source this host cannot READ is not a source that changed.
+# 7. a source this host cannot READ is a read failure, not a warm hit.
 # --------------------------------------------------------------------------- #
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root traverses a 0o000 directory")
-def test_unreadable_source_abstains_and_serves_the_warm_entry(cache_root, tmp_path):
-    """Rung 0 answers UNKNOWN, not "stale", when the path cannot be consulted.
+def test_unreadable_source_is_a_read_failure(cache_root, tmp_path):
+    """Rung 0 answers UNKNOWN when the path cannot be consulted, and UNKNOWN is
+    not a confirmation: the warm entry is not served.
 
-    Warming a cache where ``/corpus`` is mounted and reading it where it is not
-    is an ordinary HPC shape, and it used to work: the entry was served warm.
-    The first cut of this rung turned every ``stat`` failure into a re-ingest,
-    which turned that shape into a hard :class:`FetchError`. Only a genuine
-    "no such file" is evidence of a deletion; "permission denied" is evidence of
-    nothing at all.
+    A source that is unreadable when it is read is a read failure (esm-spec
+    §8.2.1); serving the warm copy would hand the consumer bytes the source no
+    longer vouches for, indistinguishable from a real read. A host that must
+    read without its sources runs offline (``spec/cache-format.md`` §4.1).
     """
     corpus = tmp_path / "corpus"
     corpus.mkdir()
@@ -387,9 +386,12 @@ def test_unreadable_source_abstains_and_serves_the_warm_entry(cache_root, tmp_pa
 
     corpus.chmod(0o000)  # the closest a test gets to "that mount is not here"
     try:
-        entry = c.fetch(url)
-        assert entry.status == "hit"
-        assert entry.path.read_bytes() == b"warm-corpus"
+        with pytest.raises(FetchError) as excinfo:
+            c.fetch(url)
+        assert not excinfo.value.not_found, "unreadable is not a definitive absence"
+        # Offline, the cache is the source of record by declaration: served.
+        offline = Cache(root=cache_root, offline=True)
+        assert offline.fetch(url).path.read_bytes() == b"warm-corpus"
     finally:
         corpus.chmod(0o755)
 
@@ -423,7 +425,7 @@ def test_only_a_genuine_absence_reads_as_missing(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# 8. a missing canonical with mirrors is not a per-read re-download.
+# 8. a missing canonical with mirrors is read through the mirrors, never stale.
 # --------------------------------------------------------------------------- #
 
 
@@ -439,29 +441,38 @@ def mem_mirror():
     return MemTransport
 
 
-def test_missing_canonical_with_mirrors_still_hits(cache_root, tmp_path, mem_mirror):
-    """A ``file://`` canonical plus a working mirror must still produce HITS.
-
-    The manifest records the canonical URL whichever candidate served the bytes
-    (``Cache._commit``), so rung 0 stats a canonical that was never there, finds
-    nothing, and — if it treated that as stale — would re-download from the
-    mirror on every single read, for ever, never once hitting. Measured before
-    the fix: 3 fetches for 3 reads.
+def test_missing_canonical_with_mirrors_reads_the_mirror(cache_root, tmp_path, mem_mirror):
+    """A ``file://`` canonical that is not there cannot confirm a warm entry,
+    so every read goes to the mirrors. The manifest records the canonical URL
+    whichever candidate served the bytes (``Cache._commit``), so nothing short
+    of a fresh read says whether those bytes are still what a source holds.
     """
     canonical = _file_url(tmp_path / "never-mounted.nc")
     c = Cache(root=cache_root)
     for i in range(3):
         entry = c.fetch(canonical, mirrors=["mem://mirror/x.nc"])
         assert entry.path.read_bytes() == mem_mirror.BODY, f"read {i}"
-    assert mem_mirror.calls == 1, "the mirror is downloaded ONCE, not once per read"
+    assert mem_mirror.calls == 3, "each read is a real read of the mirror"
+
+
+def test_deleted_canonical_with_a_failing_mirror_is_an_error(cache_root, tmp_path):
+    """A warm entry is never the fallback for a source that is gone: with the
+    canonical deleted and every mirror failing, the read fails."""
+    src = tmp_path / "x.csv"
+    src.write_bytes(b"year,value\n2016,1.0\n")
+    url = _file_url(src)
+    mirror = _file_url(tmp_path / "mirror-never-there.csv")
+    c = Cache(root=cache_root)
+    assert c.fetch(url, mirrors=[mirror]).path.read_bytes() == b"year,value\n2016,1.0\n"
+
+    src.unlink()
+    with pytest.raises(FetchError):
+        c.fetch(url, mirrors=[mirror])
 
 
 def test_mirrors_do_not_excuse_a_replaced_canonical(cache_root, tmp_path, mem_mirror):
-    """The abstention above is scoped to *absence*.
-
-    A canonical that is really there and really changed is still caught, mirrors
-    or no mirrors — otherwise configuring a mirror would silently switch the fix
-    off.
+    """A canonical that is really there and really changed is caught, mirrors
+    or no mirrors — configuring a mirror must not switch the recheck off.
     """
     src = tmp_path / "x.csv"
     src.write_bytes(b"year,value\n2016,1.0\n")

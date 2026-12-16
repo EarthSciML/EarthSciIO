@@ -124,8 +124,9 @@ end
 
 # What rung 0 learned about the `file://` source behind a cached entry. A Bool
 # cannot carry this: "the corpus was deleted", "the corpus was replaced" and
-# "this host cannot read the corpus" are three different facts, and only the
-# first two are grounds to re-ingest.
+# "this host cannot read the corpus" are three different facts, worth naming
+# apart even though the cache serves only on SOURCE_CURRENT and re-ingests on
+# every other verdict.
 const SOURCE_CURRENT = :current    # byte-for-byte the file the manifest records
 const SOURCE_REPLACED = :replaced   # present, and a different file
 const SOURCE_MISSING = :missing    # nothing there, or not a regular file
@@ -136,9 +137,8 @@ const SOURCE_UNKNOWN = :unknown    # could not be read at all; nothing learned
 The split that matters is "no such file" (the corpus is gone — the report's
 sharpest case, and it must stay a loud error) against every other failure (no
 permission, a path component that is not a directory, an I/O error — this host
-cannot see the corpus, which is not evidence that it changed). Warming a cache
-where `/corpus` is mounted and reading it where it is not must not be a hard
-failure. Returns `(stat, nothing)` or `(nothing, verdict)`."""
+cannot see the corpus, which is not evidence that it changed, nor that it did
+not). Returns `(stat, nothing)` or `(nothing, verdict)`."""
 function _stat_source(source::AbstractString)
     st = try
         stat(source)
@@ -280,8 +280,7 @@ The manifest already carries everything needed, so this is not a cache-format
 change:
 
   * nothing at the path, or not a regular file ⇒ [`SOURCE_MISSING`];
-  * the path cannot be read at all ⇒ [`SOURCE_UNKNOWN`], and rung 0 abstains
-    rather than claim a change it did not observe;
+  * the path cannot be read at all ⇒ [`SOURCE_UNKNOWN`];
   * on-disk size != `manifest.bytes` ⇒ [`SOURCE_REPLACED`], WITHOUT hashing;
   * `sha256(source)` != `manifest.sha256_content` ⇒ [`SOURCE_REPLACED`]. Size
     alone would not do: a float re-encode, a different scenario year, or any edit
@@ -297,10 +296,8 @@ file_source_state(source::AbstractString, m::Manifest) =
     file_source_is_current(source, manifest) -> Bool
 
 Rung 0 as a yes/no: is the source PROVABLY the file that was ingested? Only
-[`SOURCE_CURRENT`] is `true`. The cache does not use this — the difference
-between [`SOURCE_MISSING`], [`SOURCE_REPLACED`] and [`SOURCE_UNKNOWN`] is exactly
-what it acts on — but it is the honest predicate for a caller that just wants the
-question answered."""
+[`SOURCE_CURRENT`] is `true`, which is also the only verdict on which the cache
+serves a warm entry."""
 file_source_is_current(source::AbstractString, m::Manifest) =
     file_source_state(source, m) === SOURCE_CURRENT
 
@@ -401,7 +398,7 @@ function fetch_blob(
     mirror_urls = String[String(m) for m in mirrors]
 
     # Fast path: present + valid, no lock.
-    if present && _valid_fast(c, resolved_url, key, bp, ttl, revalidate, mirror_urls)
+    if present && _valid_fast(c, resolved_url, key, bp, ttl, revalidate)
         return CacheEntry(key, bp, get_meta(c.store, key), :hit)
     end
 
@@ -430,7 +427,7 @@ end
 # being served from a warm entry (EarthSciML/EarthSciAST#293). Offline keeps the
 # old behaviour on purpose — it trades freshness for hermeticity by design
 # (spec/offline-mode.md §3) and has no transport left to re-ingest with.
-function _valid_fast(c::Cache, url, key, bp, ttl, revalidate, mirrors = String[])
+function _valid_fast(c::Cache, url, key, bp, ttl, revalidate)
     if c.offline
         c.verify && _verify_integrity(c, url, key, bp)
         return true
@@ -451,18 +448,16 @@ function _valid_fast(c::Cache, url, key, bp, ttl, revalidate, mirrors = String[]
     if c.revalidate_file && meta !== nothing
         src = _local_source_path(url)
         if src !== nothing
-            st = source_state(c.revalidator, src, meta)
-            # REPLACED: a different file at the same path — re-ingest, which is
-            # the whole point of the rung. MISSING: nothing there — re-ingest so
-            # the transport raises the real absence; absent must not read as a
-            # stale hit — unless mirrors were supplied, because then the blob may
-            # well have come from one and re-ingesting would download the mirror
-            # again on every read (spec/cache-format.md §4.1, as in Rust and
-            # Python). UNKNOWN: the path could not be read at all — no
-            # permission, an unmounted filesystem — which is not evidence the
-            # bytes changed, so rung 0 abstains.
-            st === SOURCE_REPLACED && return false
-            st === SOURCE_MISSING && isempty(mirrors) && return false
+            # Serve the warm entry only when the source is provably the file we
+            # ingested; every other verdict re-ingests, so the transport (or a
+            # mirror) does the real read. REPLACED is a different file at the
+            # same path — the whole point of the rung. MISSING and UNKNOWN
+            # (nothing there, or a path that cannot be read: no permission, an
+            # unmounted filesystem) cannot vouch for the warm bytes, and serving
+            # them would hide a read failure behind data the consumer cannot
+            # tell from a real read (esm-spec §8.2.1; spec/cache-format.md §4.1,
+            # as in Rust and Python).
+            source_state(c.revalidator, src, meta) === SOURCE_CURRENT || return false
         end
     end
     if ttl !== nothing && meta !== nothing
@@ -508,7 +503,7 @@ function _locked_fetch(
         # outright), and a TTL that is genuinely expired still falls through to
         # the conditional GET. `_valid_fast` verifies integrity itself when it
         # says yes, so there is no second verify here.
-        if bp !== nothing && _valid_fast(c, url, key, bp, ttl, revalidate, mirrors)
+        if bp !== nothing && _valid_fast(c, url, key, bp, ttl, revalidate)
             return CacheEntry(key, bp, get_meta(c.store, key), :hit)
         end
 

@@ -158,8 +158,8 @@ documented under *Cost*):
 
 | on disk | state | verdict |
 |---|---|---|
-| nothing there, or not a regular file | `missing` | **re-ingest** (the transport then reports the real absence) — but see *mirrors* below |
-| cannot be read at all (no permission, not mounted here, I/O error) | `unknown` | **abstain** — serve as the ladder above decided |
+| nothing there, or not a regular file | `missing` | **re-ingest** (the transport then reports the real absence, or a mirror serves) |
+| cannot be read at all (no permission, not mounted here, I/O error) | `unknown` | **re-ingest** (the transport then reports the read failure, or a mirror serves) |
 | length != `bytes` | `replaced` | **re-ingest** |
 | length == `bytes` but `sha256(file)` != `sha256_content` | `replaced` | **re-ingest** |
 | length == `bytes` and hash matches | `current` | **hit** — serve the cached blob, re-ingest nothing |
@@ -167,22 +167,31 @@ documented under *Cost*):
 Four states, not a boolean. *Gone*, *changed* and *cannot tell from here* are
 different facts and the caller acts differently on each.
 
-**`unknown` abstains** because a path this host cannot read is not evidence that
-the bytes changed. Only a genuine "no such file" is a deletion; a permission
-error, a path component that is not a directory, or a filesystem that is not
-mounted on this node says nothing about the source. Treating those as stale
-turns an ordinary warm-the-cache-here, read-it-there setup into a hard fetch
-error, which is a worse failure than the one rung 0 exists to prevent — and
-unlike staleness it is loud, so it cannot even be traded for safety.
+**Only `current` is served.** A warm entry is served when the source is
+confirmed to be the file that was ingested, and never when the source cannot be
+read. A source that is absent or unreadable when it is read is a read failure,
+which esm-spec §8.2.1 requires to be reported: it must not be skipped or replaced
+by data the consumer cannot tell from a real read, and a warm copy of bytes the
+source no longer backs is exactly such data. So `missing` and `unknown` both
+re-ingest, and the re-ingest either succeeds from a mirror or fails loudly with
+the transport's own error.
 
-**`missing` with mirrors configured also abstains.** The manifest records the
-canonical URL whichever candidate actually served the bytes (§3), so when the
-canonical is a `file://` URL that was never present on this host, a `missing`
-verdict is not about the blob at all — the blob came from a mirror. Re-ingesting
-there means a fresh mirror download on *every* read, for ever, with no hit in
-between. A canonical that IS present and HAS changed is still `replaced` and is
-still re-ingested, mirrors or no mirrors: configuring a mirror must not silently
-switch the rung off. All three tracks apply this rule.
+Two consequences, both deliberate:
+
+- **A cache warmed where the source is visible and read where it is not** (a
+  filesystem mounted on a login node but not on a compute node) is a fetch error
+  online. A host that must read without its sources runs **offline**
+  ([offline-mode.md](offline-mode.md)), where rung 0 does not run and the cache
+  is the source of record by declaration, not by accident.
+- **A `file://` canonical with mirrors configured** whose file is `missing` or
+  `unknown` re-ingests through the mirrors on every read. The re-ingest is
+  conditional when the entry carries validators (§4 rule 3), so a mirror that
+  still serves the same bytes answers `304` and the entry is kept; a mirror
+  without validators is downloaded again. The manifest records the canonical URL
+  whichever candidate served the bytes (§3), so nothing short of a fresh read can
+  say whether those bytes are still what a source holds.
+
+All three tracks apply this rule.
 
 The hash is required, not optional: a size-only check waves through every
 equal-length edit (a float re-encode, a corrected value, a different scenario

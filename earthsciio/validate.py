@@ -162,7 +162,8 @@ def decide(
 
 #: Rung 0 verdicts. A boolean cannot carry these: "the corpus was deleted",
 #: "the corpus was replaced" and "this host cannot read the corpus" are three
-#: different facts and :class:`~earthsciio.cache.Cache` acts differently on each.
+#: different facts, worth naming apart even though :class:`~earthsciio.cache.Cache`
+#: serves only on :data:`CURRENT` and re-ingests on every other verdict.
 CURRENT = "current"
 REPLACED = "replaced"
 MISSING = "missing"
@@ -175,9 +176,7 @@ def _stat_source(source):
     The split that matters is :data:`errno.ENOENT` (the file is gone — the
     report's sharpest case, and it must stay a loud error) against every other
     error (``EACCES``, ``ENOTDIR``, an I/O failure — this host cannot see the
-    corpus, which is not evidence that it changed). Warming a cache where
-    ``/corpus`` is mounted and reading it where it is not must not be a hard
-    failure.
+    corpus, which is not evidence that it changed, nor that it did not).
 
     Returns ``(stat_result, None)`` or ``(None, verdict)``.
     """
@@ -307,8 +306,9 @@ def file_source_state(source: os.PathLike, manifest: Manifest) -> str:
     cache-format change:
 
     * nothing at the path, or not a regular file → :data:`MISSING`;
-    * the path cannot be read at all → :data:`UNKNOWN`, and rung 0 abstains
-      rather than claim a change it did not observe;
+    * the path cannot be read at all → :data:`UNKNOWN`. That is not a change
+      observed, but it is not a confirmation either, so the cache re-ingests
+      (the transport then reports the read failure);
     * on-disk length != ``manifest.bytes`` → :data:`REPLACED`, **without
       hashing**;
     * ``sha256(source)`` != ``manifest.sha256_content`` → :data:`REPLACED`. Size
@@ -326,9 +326,7 @@ def file_source_state(source: os.PathLike, manifest: Manifest) -> str:
 def file_source_is_current(source: os.PathLike, manifest: Manifest) -> bool:
     """Rung 0 as a yes/no: is the source **provably** the file that was ingested?
 
-    Only :data:`CURRENT` is ``True``. The cache does not use this — the
-    difference between :data:`MISSING`, :data:`REPLACED` and :data:`UNKNOWN` is
-    exactly what it acts on — but it is the honest predicate for a caller that
-    just wants the question answered.
+    Only :data:`CURRENT` is ``True``, which is also the only verdict on which
+    :class:`~earthsciio.cache.Cache` serves a warm entry.
     """
     return file_source_state(source, manifest) == CURRENT

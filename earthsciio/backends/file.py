@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 from typing import Any
 
 from ..errors import TransportError
@@ -40,7 +41,20 @@ class FileTransport:
         auth: Any | None = None,
     ) -> FetchResult:
         src = file_url_to_path(resolved_url)
-        if not os.path.isfile(src):
+        # Only "no such file" (or something that is not a regular file) is a
+        # definitive absence. A path that cannot be examined (no permission, a
+        # path component that is not a directory, an I/O error) is a read
+        # failure of unknown outcome: a probing consumer such as a zarr store
+        # must not read it as "absent" and fill the chunk (esm-spec §8.2.1).
+        try:
+            st = os.stat(src)
+        except FileNotFoundError:
+            st = None
+        except OSError as exc:
+            raise TransportError(
+                f"file transport: cannot read source {src} (from {resolved_url}): {exc}"
+            ) from exc
+        if st is None or not stat.S_ISREG(st.st_mode):
             raise TransportError(
                 f"file transport: source not found: {src} (from {resolved_url})",
                 not_found=True,
