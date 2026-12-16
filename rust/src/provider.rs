@@ -1505,11 +1505,13 @@ impl Provider {
                     if !field.dims.iter().any(|d| d == dim0) {
                         continue;
                     }
-                    let has_record = file1
+                    // Check for missing fields even when there is no inferred
+                    // successor axis and the bracket will hold the floor record.
+                    let has_field = file1
                         .variables
                         .get(name)
-                        .is_some_and(|f| dim1.is_some_and(|dim| f.dims.iter().any(|d| d == dim)));
-                    if !has_record {
+                        .is_some_and(|f| dim1.is_none_or(|dim| f.dims.iter().any(|d| d == dim)));
+                    if !has_field {
                         return Err(Error::Format {
                             format: self.loader.format.clone(),
                             detail: format!(
