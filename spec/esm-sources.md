@@ -195,9 +195,14 @@ The two-record bracket's successor is the record of the next anchor in the
 file covering it (the same file or the next one), found as above, so a record
 and its time agree: in a file with a gap the successor of the last record
 before the gap is that record again, never the one after the gap. When the
-successor's file cannot be read or its record is outside that file, the floor
-record is held (`[r, r]`, equal times). Rust also holds the floor record when
-the successor file has no candidate record dimension. The bracket's time
+successor's record is outside its file, the floor record is held (`[r, r]`,
+equal times). Rust also holds the floor record when the successor file has no
+candidate record dimension. A successor **file** that is absent or cannot be
+read is a read failure and is raised, never held: the successor's anchor is
+before `end` (or there is no `end`), so the source declares that file, and a
+held bracket is a constant field the consumer cannot tell from real data
+(esm-spec §8.2.1). A variable of the floor's file that the successor's file
+lacks is an error too, never the floor's values again. The bracket's time
 coordinate is always the two anchors, never the file's own times.
 
 **Decoding.** `decode_time_axis(values, units, calendar)` (Python and Julia;

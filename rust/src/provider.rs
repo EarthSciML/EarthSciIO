@@ -1457,7 +1457,7 @@ impl Provider {
     /// next anchor (floor + successor), retaining `time_dim` at length 2, plus a
     /// canonical 2-element epoch-seconds `time` coordinate. Handles the
     /// cross-file successor and the end-of-data clamp (a degenerate `[last, last]` bracket with equal
-    /// timestamps — never an error).
+    /// timestamps). A successor file that cannot be read is an error, never a clamp.
     fn sample_bracket(
         &self,
         cadence: &Cadence,
@@ -1489,30 +1489,32 @@ impl Provider {
         let mut succ = None;
         if has_succ {
             let next_file_anchor = temporal.file_anchor(next_anchor);
-            // A read failure at the seam is end-of-data, not an error.
+            // The successor's file is declared (its anchor is before `end`), so
+            // one that is absent or unreadable is a read failure, raised — never
+            // an end of data. Holding the floor record there would hand the
+            // consumer a constant field it cannot tell from real data
+            // (esm-spec §8.2.1).
             let file1 = if next_file_anchor == file0_anchor {
-                Some(file0.clone())
+                file0.clone()
             } else {
-                files.file(self, next_file_anchor, select).ok()
+                files.file(self, next_file_anchor, select)?
             };
-            if let Some(file1) = file1 {
-                if let Some(dim1) = self.file_time_dim(temporal, &file1)? {
-                    let r1 = file_record(
-                        self.axis_memo.record_index(
-                            &file1,
-                            temporal,
-                            dim1,
-                            next_anchor,
-                            next_file_anchor,
-                        ),
+            if let Some(dim1) = self.file_time_dim(temporal, &file1)? {
+                let r1 = file_record(
+                    self.axis_memo.record_index(
+                        &file1,
+                        temporal,
+                        dim1,
+                        next_anchor,
                         next_file_anchor,
-                    );
-                    if let Some(r1) = r1
-                        .ok()
-                        .filter(|&r| axis_len(&file1, dim1).is_some_and(|n| r < n))
-                    {
-                        succ = Some((dim1.to_owned(), file1, r1));
-                    }
+                    ),
+                    next_file_anchor,
+                );
+                if let Some(r1) = r1
+                    .ok()
+                    .filter(|&r| axis_len(&file1, dim1).is_some_and(|n| r < n))
+                {
+                    succ = Some((dim1.to_owned(), file1, r1));
                 }
             }
         }
@@ -1536,7 +1538,16 @@ impl Provider {
         let mut variables = HashMap::with_capacity(file0.variables.len());
         for (name, field) in &file0.variables {
             let stacked = if field.dims.iter().any(|d| d == dim0) {
-                let f1 = file1.variables.get(name).unwrap_or(field);
+                // A variable the successor's file lacks is missing data, not
+                // the floor record again.
+                let f1 = file1.variables.get(name).ok_or_else(|| Error::Format {
+                    format: self.loader.format.clone(),
+                    detail: format!(
+                        "source '{}': variable {name:?} is missing from the file of the \
+                         bracket successor",
+                        self.loader.name
+                    ),
+                })?;
                 let a = select_record(field, dim0, rec0)?;
                 let b = select_record(f1, dim1, rec1)?;
                 stack_two_records(a, b, time_dim)?

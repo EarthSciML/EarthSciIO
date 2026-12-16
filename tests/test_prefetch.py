@@ -816,7 +816,10 @@ def test_prefetch_process_executor_smoke(cache, errors_scenario):
     sc = errors_scenario
     member = _provider(sc["source"], 2, cache)
     ref = _provider(sc["source"], 2, cache)
-    miss = sc["missing_from"]
+    # Two records per sample: the epoch before the missing file brackets toward
+    # that file's first record, so it is the first to fail (a successor that
+    # cannot be read is a read failure, never a held record — esm-spec §8.2.1).
+    miss = sc["missing_from"] - 1
     with PrefetchGroup({"Q": member}, depth=3, workers=2, executor="process") as g:
         B = g.boundaries()
         g.start("forward", from_=miss - 3)

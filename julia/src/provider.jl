@@ -1064,8 +1064,10 @@ function _temporal_sample(p::Provider, t::Real; select = nothing)
     # The bracket: the record of `anchor` and the record of the next anchor, each
     # found by its own file's time axis, so a record and its time agree even in a
     # file with a gap or an unsorted axis. With no successor (the end of the
-    # data, a successor file that cannot be read, or a successor record outside
-    # its file) the floor record is held: `[rec0, rec0]` with equal times.
+    # data, or a successor record outside its file) the floor record is held:
+    # `[rec0, rec0]` with equal times. A successor FILE that is absent or cannot
+    # be read is a read failure and is raised, never held: a held bracket is a
+    # constant field a consumer cannot tell from real data (esm-spec §8.2.1).
     nxt = next_record_anchor(temporal, anchor)
     has_succ = temporal.stop === nothing || nxt < temporal.stop
     fa1 = file_anchor(temporal, nxt)
@@ -1100,7 +1102,7 @@ function _temporal_sample(p::Provider, t::Real; select = nothing)
             nds1, pos1 = _load_located(p, fa1, nxt, choose1; select = select)
             (nds1, pos1[1])
         catch err
-            err isa InterruptException && rethrow()
+            err isa _NoSuccessor || rethrow()
             nothing
         end
         succ === nothing ||

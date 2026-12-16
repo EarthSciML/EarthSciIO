@@ -305,6 +305,93 @@ fn interp_bracket_end_clamp_degenerates() {
 }
 
 #[test]
+fn interp_bracket_unreadable_successor_file_is_a_read_failure() {
+    // Two-hour files on local disk; only the first (hours 0-1) exists. With no
+    // `end` the second file is declared, so the bracket at hour 1 needs it, and
+    // its absence is a read failure (esm-spec §8.2.1) — never an end of data
+    // that holds hour 1 as both ends.
+    let tmp = tempfile::tempdir().unwrap();
+    let key = earthsciio::cache_key(ERA5_URL);
+    let blob = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../conformance/corpus/cache/v1/blobs")
+        .join(&key[..2])
+        .join(format!("{key}.nc"));
+    std::fs::copy(&blob, tmp.path().join("era5_00.nc")).unwrap();
+    let template = format!("file://{}/era5_[hour].nc", tmp.path().display());
+    let temporal = SourceTemporal::new(
+        datetime!(2018-11-08 00:00:00 UTC),
+        Duration::hours(1),
+        Duration::hours(2),
+    )
+    .records_per_sample(2);
+    let loader = DataSource::new("era5", "netcdf", template).temporal(temporal);
+    let cache = Arc::new(
+        Cache::builder()
+            .data_dir(tmp.path().join("cache"))
+            .offline(false)
+            .build()
+            .unwrap(),
+    );
+    let provider = Provider::new(loader, cache, None).unwrap();
+
+    let ok = provider
+        .sample_at(datetime!(2018-11-08 00:00:00 UTC))
+        .expect("hour 0's successor is in the same file");
+    assert_eq!(ok.variables["t2m"].shape, vec![2, 3, 3]);
+    match provider.sample_at(datetime!(2018-11-08 01:00:00 UTC)) {
+        Err(err) => assert!(err.to_string().contains("era5_02.nc"), "error: {err}"),
+        Ok(ds) => panic!(
+            "an absent successor file must not be held as [last, last]: got time {:?}",
+            f64s(&ds.coords["time"].field)
+        ),
+    }
+}
+
+#[test]
+fn interp_bracket_variable_missing_from_the_successor_file_is_an_error() {
+    // The successor's file (hours 2-3) is readable but lacks `t2m`: that is
+    // missing data, never the floor file's values standing in for it.
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../conformance/corpus/cache/v1/blobs");
+    let blob = |url: &str| {
+        let key = earthsciio::cache_key(url);
+        corpus.join(&key[..2]).join(format!("{key}.nc"))
+    };
+    std::fs::copy(blob(ERA5_URL), tmp.path().join("f_00.nc")).unwrap();
+    // A file with a `time` axis and other variables (Q, TP), no `t2m`.
+    std::fs::copy(
+        blob("https://data.earthsci.dev/prefetch/geosfp-hourly.20240101_0000.nc"),
+        tmp.path().join("f_02.nc"),
+    )
+    .unwrap();
+    let template = format!("file://{}/f_[hour].nc", tmp.path().display());
+    let temporal = SourceTemporal::new(
+        datetime!(2018-11-08 00:00:00 UTC),
+        Duration::hours(1),
+        Duration::hours(2),
+    )
+    .records_per_sample(2);
+    let loader = DataSource::new("era5", "netcdf", template).temporal(temporal);
+    let cache = Arc::new(
+        Cache::builder()
+            .data_dir(tmp.path().join("cache"))
+            .offline(false)
+            .build()
+            .unwrap(),
+    );
+    let provider = Provider::new(loader, cache, None).unwrap();
+    match provider.sample_at(datetime!(2018-11-08 01:00:00 UTC)) {
+        Err(err) => assert!(
+            err.to_string()
+                .contains("missing from the file of the bracket successor"),
+            "error: {err}"
+        ),
+        Ok(_) => panic!("a variable missing from the successor's file must be an error"),
+    }
+}
+
+#[test]
 fn interp_rejects_bad_mode() {
     // An unsupported records-per-sample count is a clean error at refresh, not a panic.
     let loader = DataSource::new("era5", "netcdf", ERA5_TEMPLATE).temporal(

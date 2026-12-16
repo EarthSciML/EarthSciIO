@@ -1169,14 +1169,16 @@ class Provider:
         has_succ = temporal.end is None or next_anchor < temporal.end
         succ: tuple[NativeDataset, int] | None = None
         if has_succ:
-            try:
-                n_anchor = temporal.file_anchor(next_anchor)
-                file1 = file0 if n_anchor == file0_anchor else files(n_anchor)
-                r1 = _record_index(file1, temporal, next_anchor, n_anchor)
-                if 0 <= r1 < _time_len(file1, time_dim):
-                    succ = (file1, r1)
-            except Exception:
-                succ = None  # no reachable successor — clamp below
+            # The successor's file is read OUTSIDE any guard: a file the source
+            # declares (its anchor is before ``end``) that is absent or
+            # unreadable is a read failure, never an end of data. Holding the
+            # floor record there would hand the consumer a constant field it
+            # cannot tell from real data (esm-spec §8.2.1).
+            n_anchor = temporal.file_anchor(next_anchor)
+            file1 = file0 if n_anchor == file0_anchor else files(n_anchor)
+            r1 = _record_index(file1, temporal, next_anchor, n_anchor)
+            if 0 <= r1 < _time_len(file1, time_dim):
+                succ = (file1, r1)
         if succ is None:  # end-of-data: degenerate bracket, hold the last record
             next_anchor = anchor
             succ = (file0, rec0)
