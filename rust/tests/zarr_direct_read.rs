@@ -386,7 +386,7 @@ fn array_shape_probe_works_directly_and_writes_nothing() {
 }
 
 #[test]
-fn direct_http_read_opens_metadata_when_full_get_is_chunked() {
+fn direct_http_read_opens_metadata_with_or_without_range_support() {
     let metadata = r#"{
         "zarr_format": 3,
         "node_type": "array",
@@ -405,6 +405,7 @@ fn direct_http_read_opens_metadata_when_full_get_is_chunked() {
     let server = std::thread::spawn(move || {
         let len = metadata.len();
         let full_range = format!("bytes=0-{}", len - 1);
+        let mut methods = Vec::new();
         loop {
             let mut socket = match listener.accept() {
                 Ok((socket, _)) => socket,
@@ -434,10 +435,15 @@ fn direct_http_read_opens_metadata_when_full_get_is_chunked() {
             let mut request = request.split_whitespace();
             let method = request.next().unwrap();
             let path = request.next().unwrap();
+            methods.push(method.to_owned());
             let last_modified = "Last-Modified: Thu, 01 Jan 1970 00:00:00 GMT";
             let response = match (path, method, range.as_deref()) {
-                ("/store.zarr/air/zarr.json", "HEAD", _) => format!(
+                ("/store.zarr/air/zarr.json" | "/store.zarr/static/zarr.json", "HEAD", _) => format!(
                     "HTTP/1.1 200 OK\r\nConnection: close\r\n{last_modified}\r\nContent-Length: {len}\r\n\r\n"
+                ),
+                // A static server such as Python's http.server ignores Range.
+                ("/store.zarr/static/zarr.json", "GET", _) => format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n{last_modified}\r\nContent-Length: {len}\r\n\r\n{metadata}"
                 ),
                 ("/store.zarr/air/zarr.json", "GET", Some(range)) if range == full_range => format!(
                     "HTTP/1.1 206 Partial Content\r\nConnection: close\r\n{last_modified}\r\n\
@@ -452,13 +458,16 @@ fn direct_http_read_opens_metadata_when_full_get_is_chunked() {
             };
             socket.write_all(response.as_bytes()).unwrap();
         }
+        methods
     });
 
     let options = [("allow_http".to_string(), "true".to_string())];
     let shape = array_shape_object_store(&url, "air", &options);
+    let static_shape = array_shape_object_store(&url, "static", &options);
     drop(stop);
-    server.join().unwrap();
+    assert_eq!(server.join().unwrap(), ["GET", "HEAD", "GET", "GET"]);
     assert_eq!(shape.expect("open HTTP Zarr metadata"), vec![2]);
+    assert_eq!(static_shape.expect("open static metadata"), vec![2]);
 }
 
 // ---------------------------------------------------------------------------

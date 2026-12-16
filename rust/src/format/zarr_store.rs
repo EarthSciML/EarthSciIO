@@ -27,6 +27,12 @@ use std::sync::Arc;
 use zarrs::storage::byte_range::ByteRangeIterator;
 use zarrs::storage::{Bytes, MaybeBytesIterator, ReadableStorageTraits, StorageError, StoreKey};
 
+#[cfg(feature = "object-store")]
+use {
+    super::zarr_object_store::{AsyncStore, SyncObjectStore},
+    zarrs::storage::{byte_range::ByteRange, AsyncReadableStorageTraits},
+};
+
 use crate::cache::{Cache, FetchRequest};
 
 /// Drop a `"dimension_separator": null` field from a Zarr **v2** `.zarray` JSON
@@ -58,26 +64,40 @@ pub(crate) fn sanitize_v2_array_meta(data: Vec<u8>) -> Vec<u8> {
 /// object is small and is always read in full, so rewriting it cannot interact
 /// badly with a byte-range read of a *chunk*, which passes straight through.
 #[cfg(feature = "object-store")]
-pub(crate) struct SanitizedV2<S>(Arc<S>);
+pub(super) struct SanitizedV2 {
+    pub(super) inner: Arc<SyncObjectStore>,
+    pub(super) async_store: Arc<AsyncStore>,
+    pub(super) handle: tokio::runtime::Handle,
+}
 
 #[cfg(feature = "object-store")]
-impl<S> SanitizedV2<S> {
-    /// Wrap `inner` so its `.zarray` objects are normalized on the way out.
-    pub(crate) fn new(inner: Arc<S>) -> Self {
-        Self(inner)
-    }
-
+impl SanitizedV2 {
     /// Whether `key` names a Zarr v2 array-metadata object.
     fn is_v2_array_meta(key: &StoreKey) -> bool {
         key.as_str().ends_with(".zarray")
     }
-}
 
-#[cfg(feature = "object-store")]
-impl<S: ReadableStorageTraits> SanitizedV2<S> {
+    fn get_whole(&self, key: &StoreKey) -> Result<Option<Bytes>, StorageError> {
+        // The async get is a plain GET. The sync adapter reads through
+        // get_partial_many, which uses HEAD and a bounded GET in 0.7.0.
+        match self.handle.block_on(self.async_store.get(key)) {
+            Err(StorageError::Other(message))
+                if message
+                    .split_once(" error: ")
+                    .is_some_and(|(kind, source)| {
+                        kind.starts_with("Generic ")
+                            && source == "Content-Length Header missing from response"
+                    }) =>
+            {
+                self.inner.get(key)
+            }
+            result => result,
+        }
+    }
+
     /// The sanitized whole object for a `.zarray` key.
     fn sanitized_whole(&self, key: &StoreKey) -> Result<Option<Bytes>, StorageError> {
-        let Some(raw) = self.0.get(key)? else {
+        let Some(raw) = self.get_whole(key)? else {
             return Ok(None);
         };
         Ok(Some(Bytes::from(sanitize_v2_array_meta(raw.to_vec()))))
@@ -85,14 +105,23 @@ impl<S: ReadableStorageTraits> SanitizedV2<S> {
 }
 
 #[cfg(feature = "object-store")]
-impl<S: ReadableStorageTraits> ReadableStorageTraits for SanitizedV2<S> {
+impl ReadableStorageTraits for SanitizedV2 {
     fn get_partial_many<'a>(
         &'a self,
         key: &StoreKey,
         byte_ranges: ByteRangeIterator<'a>,
     ) -> Result<MaybeBytesIterator<'a>, StorageError> {
         if !Self::is_v2_array_meta(key) {
-            return self.0.get_partial_many(key, byte_ranges);
+            let mut ranges = byte_ranges.peekable();
+            let first = ranges.next();
+            if first == Some(ByteRange::from(..)) && ranges.peek().is_none() {
+                return Ok(self
+                    .get_whole(key)?
+                    .map(|bytes| Box::new([Ok(bytes)].into_iter()) as _));
+            }
+            return self
+                .inner
+                .get_partial_many(key, Box::new(first.into_iter().chain(ranges)));
         }
         let Some(whole) = self.sanitized_whole(key)? else {
             return Ok(None);
@@ -118,7 +147,7 @@ impl<S: ReadableStorageTraits> ReadableStorageTraits for SanitizedV2<S> {
 
     fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
         if !Self::is_v2_array_meta(key) {
-            return self.0.size_key(key);
+            return self.inner.size_key(key);
         }
         Ok(self.sanitized_whole(key)?.map(|b| b.len() as u64))
     }
@@ -126,7 +155,7 @@ impl<S: ReadableStorageTraits> ReadableStorageTraits for SanitizedV2<S> {
     fn supports_get_partial(&self) -> bool {
         // Chunk reads pass straight through, so the inner store's answer is the
         // honest one: an object_store backend really does serve HTTP range GETs.
-        self.0.supports_get_partial()
+        self.inner.supports_get_partial()
     }
 }
 

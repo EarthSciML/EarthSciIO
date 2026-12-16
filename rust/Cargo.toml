@@ -147,8 +147,7 @@ object_store = { version = "0.14", optional = true, features = [
     "azure",
     "http",
 ] }
-# Keep the bounded range GET for HTTP servers that stream full GET responses
-# without Content-Length.
+# The direct read adapter uses 0.7.0's bounded full-range GET as a fallback.
 zarrs_object_store = { version = "=0.7.0", optional = true }
 tokio = { version = "1", optional = true, default-features = false, features = ["rt-multi-thread"] }
 url = { version = "2", optional = true }
