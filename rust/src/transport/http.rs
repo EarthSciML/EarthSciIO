@@ -64,6 +64,9 @@ impl HttpTransport {
     /// Construct with caller settings and let this transport manage redirects
     /// so that cached validators can be sent. Pass origin-bound credentials
     /// through an auth resolver, since client default headers apply to every hop.
+    /// Redirect hops never carry a generated `Referer`, whatever the builder's
+    /// `referer` setting, and a resolver-supplied `Referer` is dropped at the
+    /// first cross-origin hop.
     pub fn with_client_builder(builder: ClientBuilder) -> reqwest::Result<Self> {
         let client = builder.redirect(Policy::none()).build()?;
         Ok(Self {
@@ -140,6 +143,7 @@ impl HttpTransport {
                     COOKIE,
                     HeaderName::from_static("cookie2"),
                     PROXY_AUTHORIZATION,
+                    REFERER,
                     WWW_AUTHENTICATE,
                 ] {
                     headers.remove(name);
@@ -150,16 +154,9 @@ impl HttpTransport {
                 let _ = next.set_username(target.username());
                 let _ = next.set_password(target.password());
             }
-            if next.scheme() != "http" || target.scheme() != "https" {
-                let _ = target.set_username("");
-                let _ = target.set_password(None);
-                target.set_fragment(None);
-                if let Ok(referer) = HeaderValue::from_str(target.as_str()) {
-                    headers.insert(REFERER, referer);
-                }
-            } else {
-                headers.remove(REFERER);
-            }
+            // No `Referer` is generated for a redirect hop: the previous URL
+            // can carry a signed query, and a client built with
+            // `referer(false)` cannot be distinguished from one without it.
             target = next;
         }
         unreachable!()

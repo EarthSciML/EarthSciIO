@@ -89,6 +89,32 @@ pub trait Store: Send + Sync {
     /// is a debug-only suffix taken from the URL/content-type.
     fn commit_blob(&self, key: &str, staged: StagingFile, ext: &str) -> Result<PathBuf>;
 
+    /// Commit a staged download together with its manifest. A backend that
+    /// can undo a blob replacement keeps the prior blob and manifest
+    /// recoverable as a pair until the manifest is written. `had_blob` is
+    /// `false` only when the caller found no blob for `key` while holding its
+    /// lock, which lets a backend skip searching for older copies.
+    fn commit_entry(
+        &self,
+        key: &str,
+        staged: StagingFile,
+        ext: &str,
+        manifest: &Manifest,
+        had_blob: bool,
+    ) -> Result<PathBuf> {
+        let _ = had_blob;
+        let path = self.commit_blob(key, staged, ext)?;
+        self.put_meta(key, manifest)?;
+        Ok(path)
+    }
+
+    /// Finish or undo an interrupted commit of `key` before a read that does
+    /// not take the lock. A backend without commit journals has nothing to do.
+    fn settle(&self, key: &str) -> Result<()> {
+        let _ = key;
+        Ok(())
+    }
+
     /// Acquire the per-blob advisory lock (blocks until held).
     fn lock(&self, key: &str) -> Result<BlobLock>;
 

@@ -379,9 +379,15 @@ Multiple polecats/processes share one `/scratch.local` cache, so a fetch is:
    provenance so an interrupted write cannot reuse those validators.
 
 During a Rust refresh with duplicate blob slots, the store keeps a rollback
-directory until it publishes the replacement and finishes removing duplicates.
-If the writer exits mid-refresh, the next Rust writer recovers the slots while
-holding the key lock.
+directory (`blobs/<key[:2]>/.rollback-<key>`) until it publishes the
+replacement, finishes removing duplicates, **and** writes the new manifest. The
+prior blob is hard-linked into the directory, or moved there when the
+filesystem refuses the link, so no copy of its contents is made. If the writer
+exits mid-refresh, the next Rust process to take the key lock restores the
+prior blob slots unless the manifest already changed. A Rust reader that finds
+the rollback directory takes the key lock first, so a lock-free hit or offline
+read waits for a live writer and recovers after a dead one rather than pairing
+the replacement with the old manifest.
 
 The atomic rename is the real guarantee — a reader never sees a partial file
 even without taking the lock. The advisory lock merely prevents redundant

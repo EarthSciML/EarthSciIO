@@ -183,3 +183,37 @@ end
     @test c.store isa LocalStore
     @test c.store.root == root
 end
+
+@testset "put_blob!: lone legacy symlink and first-write hint" begin
+    st = LocalStore(mktempdir())
+    key = cache_key("file:///data.nc")
+    dir = EarthSciIO._blobdir(st, key)
+    mkpath(dir)
+    legacy = joinpath(dir, key * ".bin")
+    # A target under a directory that cannot be traversed stands in for an
+    # unreachable corpus; probing it would throw, lstat does not.
+    locked = mktempdir()
+    symlink(joinpath(locked, "data.nc"), legacy)
+    chmod(locked, 0o000)
+    try
+        staged = EarthSciIO.staging_path(st)
+        write(staged, b"fresh")
+        @test EarthSciIO.put_blob!(st, key, staged; ext = "nc") == legacy
+        @test !islink(legacy)
+        @test read(legacy) == b"fresh"
+    finally
+        chmod(locked, 0o700)
+    end
+
+    # A caller that found no blob under its lock skips the directory scan, so
+    # a stray sibling it never saw is left alone.
+    st2 = LocalStore(mktempdir())
+    dir2 = EarthSciIO._blobdir(st2, key)
+    mkpath(dir2)
+    write(joinpath(dir2, key * ".bin"), b"stray")
+    staged = EarthSciIO.staging_path(st2)
+    write(staged, b"fresh")
+    @test EarthSciIO.put_blob!(st2, key, staged; ext = "nc", had_blob = false) ==
+        joinpath(dir2, key * ".nc")
+    @test isfile(joinpath(dir2, key * ".bin"))
+end

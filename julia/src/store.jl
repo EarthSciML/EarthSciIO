@@ -55,9 +55,12 @@ end
 
 # Atomic commit: rename(2) the staged file into blobs/. The rename is the real
 # guarantee — a reader never sees a partial file even without taking the lock.
+#
+# `had_blob = false` says the caller looked up `key` under its lock and found no
+# blob, so a first write skips listing the fan-out directory.
 function put_blob!(
         s::LocalStore, key::AbstractString, staged::AbstractString;
-        ext::AbstractString = ""
+        ext::AbstractString = "", had_blob::Bool = true
     )
     dir = _blobdir(s, key)
     mkpath(dir)
@@ -67,12 +70,19 @@ function put_blob!(
         string(key, startswith(ext, ".") ? ext : string(".", ext))
     end
     prefix = string(key, ".")
-    prior = filter!(f -> f == key || startswith(f, prefix), readdir(dir; sort = false))
+    prior = had_blob ?
+        filter!(f -> f == key || startswith(f, prefix), readdir(dir; sort = false)) :
+        String[]
     if length(prior) == 1
         existing = only(prior)
-        # A reader may already hold the path to a lone legacy blob.
-        if existing != fname && isfile(joinpath(dir, existing))
-            fname = existing
+        # A reader may already hold the path to a lone legacy blob. `lstat`
+        # classifies the entry itself: a legacy symlink's target may be
+        # unreachable, and rename(2) replaces the link, not its target.
+        if existing != fname
+            st = lstat(joinpath(dir, existing))
+            if islink(st) || isfile(st)
+                fname = existing
+            end
         end
     end
     target = joinpath(dir, fname)

@@ -667,6 +667,52 @@ fn absence_markers_omit_signed_mirror_urls() {
     assert!(!marker.reason.contains("synthetic-secret"));
 }
 
+/// Accept one request on a fresh port, record its head, and reply.
+fn record_once(reply: String) -> (String, std::thread::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut head = String::new();
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() != 0 && line != "\r\n" {
+            head.push_str(&line);
+            line.clear();
+        }
+        stream.write_all(reply.as_bytes()).unwrap();
+        head
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[test]
+fn cross_origin_redirects_never_send_the_signed_url_as_referer() {
+    use earthsciio::transport::HttpTransport;
+
+    let (target, target_head) =
+        record_once("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata".to_string());
+    let (origin, _) = record_once(format!(
+        "HTTP/1.1 302 Found\r\nLocation: {target}/data.nc\r\nContent-Length: 0\r\n\r\n"
+    ));
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(false)
+        .register_transport(Arc::new(
+            HttpTransport::with_client_builder(reqwest::blocking::Client::builder().referer(false))
+                .unwrap(),
+        ))
+        .build()
+        .unwrap();
+    let url = format!("{origin}/data.nc?signature=synthetic-secret");
+    let blob = cache.fetch(&FetchRequest::new(&url)).unwrap();
+    assert_eq!(std::fs::read(blob.path).unwrap(), b"data");
+    let head = target_head.join().unwrap().to_ascii_lowercase();
+    assert!(!head.contains("referer:"), "{head}");
+    assert!(!head.contains("synthetic-secret"), "{head}");
+}
+
 // --- auth seam through the http transport -----------------------------------
 
 #[test]

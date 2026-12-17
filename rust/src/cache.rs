@@ -172,6 +172,8 @@ impl Cache {
     // --- offline ------------------------------------------------------------
 
     fn read_offline(&self, key: &str, url: &str, record_absence: bool) -> Result<CachedBlob> {
+        // Never read the middle of an interrupted refresh.
+        self.store.settle(key)?;
         let Some(path) = self.store.get_blob_hinted(key, &ext_from_url(url)) else {
             // The source said "not found" when the cache was warmed; offline
             // that recorded answer stands in for it (`spec/cache-format.md`
@@ -212,16 +214,20 @@ impl Cache {
 
     fn fetch_online(&self, key: &str, req: &FetchRequest) -> Result<CachedBlob> {
         // Fast path: present + valid → return without taking a lock.
-        if let Some(hit) = self.try_hit(key, req)? {
+        self.store.settle(key)?;
+        let ext = ext_from_url(req.resolved_url);
+        if let Some(hit) = self.try_hit(key, req, self.store.get_blob_hinted(key, &ext))? {
             return Ok(hit);
         }
         // Slow path: serialize redundant downloads behind the per-blob lock,
         // then re-check (a racer may have just filled it).
         let _lock = self.store.lock(key)?;
-        if let Some(hit) = self.try_hit(key, req)? {
+        let blob = self.store.get_blob_hinted(key, &ext);
+        let had_blob = blob.is_some();
+        if let Some(hit) = self.try_hit(key, req, blob)? {
             return Ok(hit);
         }
-        let fetched = self.download_locked(key, req);
+        let fetched = self.download_locked(key, req, had_blob);
         if let Err(e) = &fetched {
             if req.record_absence && e.is_not_found() {
                 self.store.put_absent(
@@ -235,11 +241,13 @@ impl Cache {
 
     /// Return the cached blob only if the validation ladder says `Hit`.
     /// `Revalidate`/`Miss` ⇒ `None` (caller proceeds to download).
-    fn try_hit(&self, key: &str, req: &FetchRequest) -> Result<Option<CachedBlob>> {
-        let Some(path) = self
-            .store
-            .get_blob_hinted(key, &ext_from_url(req.resolved_url))
-        else {
+    fn try_hit(
+        &self,
+        key: &str,
+        req: &FetchRequest,
+        blob: Option<PathBuf>,
+    ) -> Result<Option<CachedBlob>> {
+        let Some(path) = blob else {
             return Ok(None);
         };
         let Some(manifest) = self.store.get_meta(key)? else {
@@ -284,8 +292,8 @@ impl Cache {
         }
     }
 
-    fn download_locked(&self, key: &str, req: &FetchRequest) -> Result<CachedBlob> {
-        match self.download_locked_with(key, req, true) {
+    fn download_locked(&self, key: &str, req: &FetchRequest, had_blob: bool) -> Result<CachedBlob> {
+        match self.download_locked_with(key, req, true, had_blob) {
             // Validators survived but the blob did not — a pruned store, a disk
             // cleanup, a partially restored cache, or a caller that evicts blobs
             // between fetches to bound peak disk (exactly what the ISRM runners
@@ -294,7 +302,7 @@ impl Cache {
             // entry would be permanently unfetchable. Retry ONCE without
             // validators. Mirrors the Python fix (EarthSciIO 195610a).
             Err(Error::Integrity { ref detail, .. }) if detail.starts_with("304 Not Modified") => {
-                self.download_locked_with(key, req, false)
+                self.download_locked_with(key, req, false, had_blob)
             }
             other => other,
         }
@@ -305,6 +313,7 @@ impl Cache {
         key: &str,
         req: &FetchRequest,
         use_validators: bool,
+        had_blob: bool,
     ) -> Result<CachedBlob> {
         let prior = self.store.get_meta(key)?;
 
@@ -373,7 +382,7 @@ impl Cache {
                     });
                 }
                 Ok(fetched) => {
-                    return self.commit_result(key, req, fetched, prior, staging);
+                    return self.commit_result(key, req, fetched, prior, staging, had_blob);
                 }
                 Err(e) => {
                     all_not_found &= e.is_not_found();
@@ -404,6 +413,7 @@ impl Cache {
         fetched: ScopedFetch,
         prior: Option<Manifest>,
         staging: StagingFile,
+        had_blob: bool,
     ) -> Result<CachedBlob> {
         let ScopedFetch {
             result,
@@ -472,10 +482,6 @@ impl Cache {
                         self.store.put_meta(key, &old)?;
                     }
                 }
-                let ext = ext_from_url(req.resolved_url);
-                let path = self.store.commit_blob(key, staging, &ext)?;
-                // A download always wins over an earlier recorded absence.
-                self.store.remove_absent(key)?;
                 let manifest = Manifest {
                     auth_realm: req.auth_realm.map(str::to_string),
                     bytes,
@@ -490,7 +496,12 @@ impl Cache {
                     validator_url_sha256: validator_url_sha256
                         .filter(|_| result.etag.is_some() || result.last_modified.is_some()),
                 };
-                self.store.put_meta(key, &manifest)?;
+                let ext = ext_from_url(req.resolved_url);
+                let path = self
+                    .store
+                    .commit_entry(key, staging, &ext, &manifest, had_blob)?;
+                // A download always wins over an earlier recorded absence.
+                self.store.remove_absent(key)?;
                 Ok(CachedBlob {
                     key: key.to_string(),
                     path,
