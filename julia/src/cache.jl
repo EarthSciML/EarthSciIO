@@ -12,6 +12,19 @@ end
 Base.showerror(io::IO, e::CacheMiss) =
     print(io, "CacheMiss: no cached blob for resolved_url=", e.url, " (key=", e.key, ")")
 
+"""Raised when the source DEFINITIVELY reports that the object does not exist —
+HTTP 404/410, or no such file for `file://` — or, offline, when an absence marker
+records that it did (spec/cache-format.md §3.1). Every other failure (a timeout,
+a 5xx, a 403, a path that cannot be read) is a different error, because there
+existence is unknown. A store-backed Zarr read turns this, and only this, into
+`fill_value` for a chunk."""
+struct SourceNotFound <: Exception
+    url::String
+    reason::String
+end
+Base.showerror(io::IO, e::SourceNotFound) =
+    print(io, "SourceNotFound: ", e.url, " (", e.reason, ")")
+
 """Raised when a blob's bytes do not match its manifest `sha256_content`."""
 struct IntegrityError <: Exception
     url::String
@@ -69,6 +82,7 @@ end
 resolved — UTF-8, no trailing newline, no normalization — so all three language
 tracks hash the identical byte string and share the cache."""
 cache_key(resolved_url::AbstractString) = bytes2hex(sha256(codeunits(resolved_url)))
+_validator_url_key(url::AbstractString) = cache_key("earthsciio-validator-url-v1:" * url)
 
 """Sub-range request: `#bytes=<a>-<b>` is appended before hashing, so a
 byte-slice is its own cache entry."""
@@ -124,8 +138,9 @@ end
 
 # What rung 0 learned about the `file://` source behind a cached entry. A Bool
 # cannot carry this: "the corpus was deleted", "the corpus was replaced" and
-# "this host cannot read the corpus" are three different facts, and only the
-# first two are grounds to re-ingest.
+# "this host cannot read the corpus" are three different facts, worth naming
+# apart even though the cache serves only on SOURCE_CURRENT and re-ingests on
+# every other verdict.
 const SOURCE_CURRENT = :current    # byte-for-byte the file the manifest records
 const SOURCE_REPLACED = :replaced   # present, and a different file
 const SOURCE_MISSING = :missing    # nothing there, or not a regular file
@@ -136,9 +151,8 @@ const SOURCE_UNKNOWN = :unknown    # could not be read at all; nothing learned
 The split that matters is "no such file" (the corpus is gone — the report's
 sharpest case, and it must stay a loud error) against every other failure (no
 permission, a path component that is not a directory, an I/O error — this host
-cannot see the corpus, which is not evidence that it changed). Warming a cache
-where `/corpus` is mounted and reading it where it is not must not be a hard
-failure. Returns `(stat, nothing)` or `(nothing, verdict)`."""
+cannot see the corpus, which is not evidence that it changed, nor that it did
+not). Returns `(stat, nothing)` or `(nothing, verdict)`."""
 function _stat_source(source::AbstractString)
     st = try
         stat(source)
@@ -234,6 +248,13 @@ function source_state(rev::SourceRevalidator, source::AbstractString, m::Manifes
     if remembered !== nothing && remembered[1] == fingerprint[1] &&
             remembered[2] == fingerprint[2] &&
             fingerprint[2] < remembered[4] - SOURCE_RACY_MARGIN
+        # Permissions can change without changing the fingerprint.
+        try
+            close(open(source))
+        catch err
+            err isa InterruptException && rethrow()
+            return SOURCE_UNKNOWN
+        end
         return _source_verdict(remembered[3], m)
     end
     hashed_at = time()
@@ -280,8 +301,7 @@ The manifest already carries everything needed, so this is not a cache-format
 change:
 
   * nothing at the path, or not a regular file ⇒ [`SOURCE_MISSING`];
-  * the path cannot be read at all ⇒ [`SOURCE_UNKNOWN`], and rung 0 abstains
-    rather than claim a change it did not observe;
+  * the path cannot be read at all ⇒ [`SOURCE_UNKNOWN`];
   * on-disk size != `manifest.bytes` ⇒ [`SOURCE_REPLACED`], WITHOUT hashing;
   * `sha256(source)` != `manifest.sha256_content` ⇒ [`SOURCE_REPLACED`]. Size
     alone would not do: a float re-encode, a different scenario year, or any edit
@@ -297,10 +317,8 @@ file_source_state(source::AbstractString, m::Manifest) =
     file_source_is_current(source, manifest) -> Bool
 
 Rung 0 as a yes/no: is the source PROVABLY the file that was ingested? Only
-[`SOURCE_CURRENT`] is `true`. The cache does not use this — the difference
-between [`SOURCE_MISSING`], [`SOURCE_REPLACED`] and [`SOURCE_UNKNOWN`] is exactly
-what it acts on — but it is the honest predicate for a caller that just wants the
-question answered."""
+[`SOURCE_CURRENT`] is `true`, which is also the only verdict on which the cache
+serves a warm entry."""
 file_source_is_current(source::AbstractString, m::Manifest) =
     file_source_state(source, m) === SOURCE_CURRENT
 
@@ -393,7 +411,8 @@ function fetch_blob(
         c::Cache, resolved_url::AbstractString;
         source_loader = nothing, auth_realm = nothing,
         ttl::Union{Real, Nothing} = nothing, revalidate::Bool = false,
-        store_read::Bool = false, mirrors = String[]
+        store_read::Bool = false, mirrors = String[],
+        record_absence::Bool = false
     )
     key = cache_key(resolved_url)
     bp = get_blob(c.store, key)
@@ -401,11 +420,21 @@ function fetch_blob(
     mirror_urls = String[String(m) for m in mirrors]
 
     # Fast path: present + valid, no lock.
-    if present && _valid_fast(c, resolved_url, key, bp, ttl, revalidate, mirror_urls)
+    if present && _valid_fast(c, resolved_url, key, bp, ttl, revalidate)
         return CacheEntry(key, bp, get_meta(c.store, key), :hit)
     end
 
     if c.offline
+        # The source said "not found" when the cache was warmed; offline that
+        # recorded answer stands in for it (spec/cache-format.md §3.1).
+        if !present && record_absence
+            m = get_absent(c.store, key)
+            m !== nothing && m.url == resolved_url && throw(
+                SourceNotFound(
+                    String(resolved_url), "recorded absent at $(m.recorded_at) ($(m.reason))"
+                )
+            )
+        end
         throw(CacheMiss(resolved_url, key))
     end
 
@@ -415,7 +444,7 @@ function fetch_blob(
     # appears under the lock means a peer filled it: reuse it).
     return _locked_fetch(
         c, resolved_url, key, source_loader, auth_realm, present,
-        store_read, ttl, revalidate, mirror_urls
+        store_read, ttl, revalidate, mirror_urls, record_absence
     )
 end
 
@@ -430,7 +459,7 @@ end
 # being served from a warm entry (EarthSciML/EarthSciAST#293). Offline keeps the
 # old behaviour on purpose — it trades freshness for hermeticity by design
 # (spec/offline-mode.md §3) and has no transport left to re-ingest with.
-function _valid_fast(c::Cache, url, key, bp, ttl, revalidate, mirrors = String[])
+function _valid_fast(c::Cache, url, key, bp, ttl, revalidate)
     if c.offline
         c.verify && _verify_integrity(c, url, key, bp)
         return true
@@ -451,18 +480,16 @@ function _valid_fast(c::Cache, url, key, bp, ttl, revalidate, mirrors = String[]
     if c.revalidate_file && meta !== nothing
         src = _local_source_path(url)
         if src !== nothing
-            st = source_state(c.revalidator, src, meta)
-            # REPLACED: a different file at the same path — re-ingest, which is
-            # the whole point of the rung. MISSING: nothing there — re-ingest so
-            # the transport raises the real absence; absent must not read as a
-            # stale hit — unless mirrors were supplied, because then the blob may
-            # well have come from one and re-ingesting would download the mirror
-            # again on every read (spec/cache-format.md §4.1, as in Rust and
-            # Python). UNKNOWN: the path could not be read at all — no
-            # permission, an unmounted filesystem — which is not evidence the
-            # bytes changed, so rung 0 abstains.
-            st === SOURCE_REPLACED && return false
-            st === SOURCE_MISSING && isempty(mirrors) && return false
+            # Serve the warm entry only when the source is provably the file we
+            # ingested; every other verdict re-ingests, so the transport (or a
+            # mirror) does the real read. REPLACED is a different file at the
+            # same path — the whole point of the rung. MISSING and UNKNOWN
+            # (nothing there, or a path that cannot be read: no permission, an
+            # unmounted filesystem) cannot vouch for the warm bytes, and serving
+            # them would hide a read failure behind data the consumer cannot
+            # tell from a real read (esm-spec §8.2.1; spec/cache-format.md §4.1,
+            # as in Rust and Python).
+            source_state(c.revalidator, src, meta) === SOURCE_CURRENT || return false
         end
     end
     if ttl !== nothing && meta !== nothing
@@ -485,7 +512,7 @@ end
 function _locked_fetch(
         c::Cache, url, key, source_loader, auth_realm, want_revalidate,
         store_read::Bool = false, ttl = nothing,
-        revalidate::Bool = false, mirrors = String[]
+        revalidate::Bool = false, mirrors = String[], record_absence::Bool = false
     )
     return lock_key(c.store, key) do
         # Re-check under the lock. When filling a miss, a blob that appeared
@@ -508,37 +535,54 @@ function _locked_fetch(
         # outright), and a TTL that is genuinely expired still falls through to
         # the conditional GET. `_valid_fast` verifies integrity itself when it
         # says yes, so there is no second verify here.
-        if bp !== nothing && _valid_fast(c, url, key, bp, ttl, revalidate, mirrors)
+        if bp !== nothing && _valid_fast(c, url, key, bp, ttl, revalidate)
             return CacheEntry(key, bp, get_meta(c.store, key), :hit)
         end
 
         meta = get_meta(c.store, key)
-        # Only send conditional-GET headers when there is a cached blob to fall
-        # back on; otherwise force a full GET.
-        conditional = (bp !== nothing && meta !== nothing) ?
-            (etag = meta.etag, last_modified = meta.last_modified) : NamedTuple()
         staged = staging_path(c.store)
         try
-            res = _fetch_candidates(
-                c, String(url), mirrors, staged, conditional, auth_realm, store_read
-            )
+            res, candidate_hash = try
+                _fetch_candidates(
+                    c, String(url), mirrors, staged, bp === nothing ? nothing : meta,
+                    auth_realm, store_read
+                )
+            catch err
+                # Every candidate said "not found": record it for a caller to
+                # which that is an answer (spec/cache-format.md §3.1).
+                if record_absence && err isa SourceNotFound
+                    reason = err.reason in ("no such file", "HTTP 404", "HTTP 410") ?
+                        err.reason : "source reported absent"
+                    put_absent!(c.store, key, AbsentMarker(String(url), rfc3339_utc(), reason))
+                end
+                rethrow()
+            end
 
             if res.status == :not_modified
                 bp2 = get_blob(c.store, key)
                 bp2 === nothing &&
                     error("transport reported 304 but no cached blob present for $url")
-                newmeta = _touch_fetched_at(meta)
-                newmeta === nothing || put_meta!(c.store, key, newmeta)
+                c.verify && _verify_integrity(c, url, key, bp2)
+                newmeta = _update_manifest(meta; fetched_at = rfc3339_utc())
+                put_meta!(c.store, key, newmeta)
                 return CacheEntry(key, bp2, newmeta, :not_modified)
             end
 
             sha = bytes2hex(open(sha256, staged))
             nbytes = filesize(staged)
-            committed = put_blob!(c.store, key, staged; ext = url_ext(url))
+            if meta !== nothing && meta.validator_url_sha256 !== nothing && meta.sha256_content != sha
+                # An interrupted publish must leave the old validators unusable.
+                put_meta!(c.store, key, _update_manifest(meta; validator_url_sha256 = nothing))
+            end
+            committed = _put_fetched_blob!(
+                c.store, key, staged, url_ext(url), bp !== nothing
+            )
+            remove_absent!(c.store, key)   # a download always wins over an absence
             manifest = Manifest(
                 String(url), res.etag, res.last_modified, sha,
                 nbytes, rfc3339_utc(),
-                _strornothing(source_loader), _strornothing(auth_realm)
+                _strornothing(source_loader), _strornothing(auth_realm),
+                res.etag === nothing && res.last_modified === nothing ? nothing : candidate_hash
             )
             put_meta!(c.store, key, manifest)
             return CacheEntry(key, committed, manifest, :downloaded)
@@ -551,7 +595,7 @@ end
 # Download the first candidate that succeeds — the primary URL, then each mirror
 # in order — into `staged`. A failure of every candidate rethrows the primary's
 # error when there were no mirrors (unchanged behaviour), else names them all.
-function _fetch_candidates(c::Cache, url::String, mirrors, staged, conditional, auth_realm, store_read)
+function _fetch_candidates(c::Cache, url::String, mirrors, staged, meta, auth_realm, store_read)
     candidates = String[url; mirrors]
     # Resolved once, before any candidate: an auth error is the caller's, not a
     # failed mirror, so it is thrown as itself rather than retried per mirror.
@@ -560,12 +604,26 @@ function _fetch_candidates(c::Cache, url::String, mirrors, staged, conditional, 
     for cand in candidates
         try
             transport = TRANSPORT_REGISTRY[url_scheme(cand)]
-            return fetch!(
+            candidate_hash = _validator_url_key(cand)
+            conditional = NamedTuple()
+            if meta !== nothing && meta.validator_url_sha256 !== nothing &&
+                    (meta.etag !== nothing || meta.last_modified !== nothing)
+                if transport isa Union{HttpTransport, S3Transport}
+                    conditional = (; meta.etag, meta.last_modified, validator_url_sha256 = meta.validator_url_sha256)
+                elseif meta.validator_url_sha256 == candidate_hash
+                    conditional = (; meta.etag, meta.last_modified)
+                end
+            end
+            res = fetch!(
                 transport, cand, staged;
                 conditional = conditional,
                 auth = auth,
                 store_read = store_read
             )
+            serving_hash = something(res.validator_url_sha256, candidate_hash)
+            res.status == :not_modified && (isempty(conditional) || serving_hash != meta.validator_url_sha256) &&
+                error("304 Not Modified on an unconditional request")
+            return res, serving_hash
         catch err
             err isa InterruptException && rethrow()
             length(candidates) == 1 && rethrow()
@@ -574,11 +632,15 @@ function _fetch_candidates(c::Cache, url::String, mirrors, staged, conditional, 
         end
     end
     detail = join(("$u: $(sprint(showerror, e))" for (u, e) in errs), "; ")
+    # Only when EVERY candidate definitively reported absence is the object
+    # absent; one that merely failed might well have had it.
+    all(e isa SourceNotFound for (_, e) in errs) && throw(
+        SourceNotFound(url, join(("$u: $(e.reason)" for (u, e) in errs), "; "))
+    )
     error("all $(length(candidates)) candidate URLs failed for $url ($detail)")
 end
 
-_touch_fetched_at(::Nothing) = nothing
-_touch_fetched_at(m::Manifest) = Manifest(
-    m.url, m.etag, m.last_modified,
-    m.sha256_content, m.bytes, rfc3339_utc(), m.source_loader, m.auth_realm
+_update_manifest(m::Manifest; fetched_at = m.fetched_at, validator_url_sha256 = m.validator_url_sha256) = Manifest(
+    m.url, m.etag, m.last_modified, m.sha256_content, m.bytes,
+    fetched_at, m.source_loader, m.auth_realm, validator_url_sha256
 )

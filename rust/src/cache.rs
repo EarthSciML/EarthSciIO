@@ -32,11 +32,11 @@ use crate::clock::now_rfc3339;
 use crate::datadir;
 use crate::error::{Error, Result};
 use crate::key::{cache_key, sha256_file};
-use crate::manifest::{Manifest, MANIFEST_SCHEMA};
+use crate::manifest::{AbsentMarker, Manifest, MANIFEST_SCHEMA};
 use crate::offline;
 use crate::store::{LocalStore, StagingFile, Store, StoreRegistry};
 use crate::transport::{
-    CdsTransport, Conditional, FetchResult, FetchStatus, FileTransport, HttpTransport, S3Transport,
+    CdsTransport, Conditional, FetchStatus, FileTransport, HttpTransport, S3Transport, ScopedFetch,
     Transport, TransportRegistry,
 };
 use crate::validate::{self, CacheDecision, SourceState, Temporal};
@@ -69,6 +69,12 @@ pub struct FetchRequest<'a> {
     /// Failover mirror URLs, tried in order after the primary. They share the
     /// **same** cache identity — the key/manifest record the canonical URL.
     pub mirrors: &'a [&'a str],
+    /// Opt into absence markers (`spec/cache-format.md` §3.1), for a
+    /// store-backed reader to which "not found" is an answer (a Zarr chunk
+    /// never written): online, a definitive absence from every source is
+    /// recorded; offline, a recorded absence is [`Error::NotFound`] instead of
+    /// [`Error::CacheMiss`].
+    pub record_absence: bool,
 }
 
 impl<'a> FetchRequest<'a> {
@@ -102,6 +108,11 @@ impl<'a> FetchRequest<'a> {
     /// Set failover mirror URLs.
     pub fn mirrors(mut self, mirrors: &'a [&'a str]) -> Self {
         self.mirrors = mirrors;
+        self
+    }
+    /// Opt into absence markers (see [`FetchRequest::record_absence`]).
+    pub fn record_absence(mut self, record: bool) -> Self {
+        self.record_absence = record;
         self
     }
 }
@@ -146,7 +157,7 @@ impl Cache {
     pub fn fetch(&self, req: &FetchRequest) -> Result<CachedBlob> {
         let key = cache_key(req.resolved_url);
         if self.offline {
-            self.read_offline(&key, req.resolved_url)
+            self.read_offline(&key, req.resolved_url, req.record_absence)
         } else {
             self.fetch_online(&key, req)
         }
@@ -155,19 +166,34 @@ impl Cache {
     /// Convenience: a plain offline read of a resolved URL.
     pub fn get_offline(&self, resolved_url: &str) -> Result<CachedBlob> {
         let key = cache_key(resolved_url);
-        self.read_offline(&key, resolved_url)
+        self.read_offline(&key, resolved_url, false)
     }
 
     // --- offline ------------------------------------------------------------
 
-    fn read_offline(&self, key: &str, url: &str) -> Result<CachedBlob> {
-        let path = self
-            .store
-            .get_blob_hinted(key, &ext_from_url(url))
-            .ok_or_else(|| Error::CacheMiss {
+    fn read_offline(&self, key: &str, url: &str, record_absence: bool) -> Result<CachedBlob> {
+        // Never read the middle of an interrupted refresh.
+        self.store.settle(key)?;
+        let Some(path) = self.store.get_blob_hinted(key, &ext_from_url(url)) else {
+            // The source said "not found" when the cache was warmed; offline
+            // that recorded answer stands in for it (`spec/cache-format.md`
+            // §3.1). Without one, a miss is a miss.
+            if record_absence {
+                if let Some(marker) = self.store.get_absent(key)?.filter(|m| m.url == url) {
+                    return Err(Error::NotFound {
+                        url: url.to_string(),
+                        detail: format!(
+                            "recorded absent at {} ({})",
+                            marker.recorded_at, marker.reason
+                        ),
+                    });
+                }
+            }
+            return Err(Error::CacheMiss {
                 url: url.to_string(),
                 key: key.to_string(),
-            })?;
+            });
+        };
         // A valid entry has a manifest too; treat an entry missing its manifest
         // as a miss rather than returning a blob with no provenance.
         let manifest = self.store.get_meta(key)?.ok_or_else(|| Error::CacheMiss {
@@ -188,25 +214,40 @@ impl Cache {
 
     fn fetch_online(&self, key: &str, req: &FetchRequest) -> Result<CachedBlob> {
         // Fast path: present + valid → return without taking a lock.
-        if let Some(hit) = self.try_hit(key, req)? {
+        self.store.settle(key)?;
+        let ext = ext_from_url(req.resolved_url);
+        if let Some(hit) = self.try_hit(key, req, self.store.get_blob_hinted(key, &ext))? {
             return Ok(hit);
         }
         // Slow path: serialize redundant downloads behind the per-blob lock,
         // then re-check (a racer may have just filled it).
         let _lock = self.store.lock(key)?;
-        if let Some(hit) = self.try_hit(key, req)? {
+        let blob = self.store.get_blob_hinted(key, &ext);
+        let had_blob = blob.is_some();
+        if let Some(hit) = self.try_hit(key, req, blob)? {
             return Ok(hit);
         }
-        self.download_locked(key, req)
+        let fetched = self.download_locked(key, req, had_blob);
+        if let Err(e) = &fetched {
+            if req.record_absence && e.is_not_found() {
+                self.store.put_absent(
+                    key,
+                    &AbsentMarker::new(req.resolved_url, "source reported absent"),
+                )?;
+            }
+        }
+        fetched
     }
 
     /// Return the cached blob only if the validation ladder says `Hit`.
     /// `Revalidate`/`Miss` ⇒ `None` (caller proceeds to download).
-    fn try_hit(&self, key: &str, req: &FetchRequest) -> Result<Option<CachedBlob>> {
-        let Some(path) = self
-            .store
-            .get_blob_hinted(key, &ext_from_url(req.resolved_url))
-        else {
+    fn try_hit(
+        &self,
+        key: &str,
+        req: &FetchRequest,
+        blob: Option<PathBuf>,
+    ) -> Result<Option<CachedBlob>> {
+        let Some(path) = blob else {
             return Ok(None);
         };
         let Some(manifest) = self.store.get_meta(key)? else {
@@ -223,30 +264,18 @@ impl Cache {
                 // (EarthSciML/EarthSciAST#293).
                 if self.revalidate_file_sources {
                     if let Some(src) = local_source_path(req.resolved_url) {
-                        match self.revalidator.state(&src, &manifest) {
-                            // Provably the file we ingested. Serve it.
-                            SourceState::Current => {}
-                            // A different file at the same path. Re-ingest —
-                            // this is the whole point of the rung.
-                            SourceState::Replaced => return Ok(None),
-                            // Nothing at the path. Re-ingest so the transport
-                            // raises the real absence: absent must not read as
-                            // a stale hit. UNLESS mirrors were supplied — then
-                            // the blob may well have come from one of them (the
-                            // manifest records the canonical URL either way,
-                            // `commit_result`), and re-ingesting would mean a
-                            // fresh mirror download on every single read, for
-                            // ever, with no hit in between. Serving the warm
-                            // entry is the lesser of those.
-                            SourceState::Missing if req.mirrors.is_empty() => return Ok(None),
-                            SourceState::Missing => {}
-                            // We could not read the path at all — no
-                            // permission, an unmounted filesystem. That is not
-                            // evidence the bytes changed, so rung 0 abstains
-                            // and the ladder's verdict stands. Warming a cache
-                            // where the corpus is visible and reading it where
-                            // it is not must not be a hard failure.
-                            SourceState::Unknown => {}
+                        // Serve the warm entry only when the source is
+                        // provably the file we ingested. Every other verdict
+                        // re-ingests, so the transport (or a mirror) does the
+                        // real read: `Replaced` is a different file at the same
+                        // path (the whole point of the rung); `Missing` and
+                        // `Unknown` (nothing at the path, or a path that cannot
+                        // be read: no permission, an unmounted filesystem)
+                        // cannot vouch for the warm bytes, and serving them
+                        // would hide a read failure behind data the consumer
+                        // cannot tell from a real read (esm-spec §8.2.1).
+                        if self.revalidator.state(&src, &manifest) != SourceState::Current {
+                            return Ok(None);
                         }
                     }
                 }
@@ -263,8 +292,8 @@ impl Cache {
         }
     }
 
-    fn download_locked(&self, key: &str, req: &FetchRequest) -> Result<CachedBlob> {
-        match self.download_locked_with(key, req, true) {
+    fn download_locked(&self, key: &str, req: &FetchRequest, had_blob: bool) -> Result<CachedBlob> {
+        match self.download_locked_with(key, req, true, had_blob) {
             // Validators survived but the blob did not — a pruned store, a disk
             // cleanup, a partially restored cache, or a caller that evicts blobs
             // between fetches to bound peak disk (exactly what the ISRM runners
@@ -273,7 +302,7 @@ impl Cache {
             // entry would be permanently unfetchable. Retry ONCE without
             // validators. Mirrors the Python fix (EarthSciIO 195610a).
             Err(Error::Integrity { ref detail, .. }) if detail.starts_with("304 Not Modified") => {
-                self.download_locked_with(key, req, false)
+                self.download_locked_with(key, req, false, had_blob)
             }
             other => other,
         }
@@ -284,15 +313,9 @@ impl Cache {
         key: &str,
         req: &FetchRequest,
         use_validators: bool,
+        had_blob: bool,
     ) -> Result<CachedBlob> {
         let prior = self.store.get_meta(key)?;
-        let conditional = match &prior {
-            Some(m) if use_validators => Conditional {
-                etag: m.etag.clone(),
-                last_modified: m.last_modified.clone(),
-            },
-            _ => Conditional::default(),
-        };
 
         // Resolve the auth resolver up front — an unknown realm is a clean error.
         let auth: Option<Arc<dyn AuthResolver>> = match req.auth_realm {
@@ -308,6 +331,26 @@ impl Cache {
         sources.extend_from_slice(req.mirrors);
 
         let mut last_err: Option<Error> = None;
+        let conditional = prior.as_ref().and_then(|m| {
+            let scope = m.validator_url_sha256.as_deref()?;
+            (use_validators
+                && (m.etag.is_some() || m.last_modified.is_some())
+                && req
+                    .expected_checksum
+                    .is_none_or(|expected| expected.eq_ignore_ascii_case(&m.sha256_content)))
+            .then(|| {
+                (
+                    scope,
+                    Conditional {
+                        etag: m.etag.clone(),
+                        last_modified: m.last_modified.clone(),
+                    },
+                )
+            })
+        });
+        let validators = conditional
+            .as_ref()
+            .map(|(scope, conditional)| (*scope, conditional));
         // Track whether EVERY source reported a definitive absence, so the
         // caller can distinguish "the object is not there" from "we could not
         // find out" (see Error::is_not_found).
@@ -325,9 +368,21 @@ impl Cache {
                 continue;
             };
             let staging = self.store.new_staging()?;
-            match transport.fetch_hashed(src, staging.path(), &conditional, auth.as_deref()) {
+            match transport.fetch_scoped(src, staging.path(), validators, auth.as_deref()) {
+                Ok(fetched)
+                    if fetched.result.status == FetchStatus::NotModified
+                        && validators.is_none_or(|(scope, _)| {
+                            Some(scope) != fetched.validator_url_sha256.as_deref()
+                        }) =>
+                {
+                    all_not_found = false;
+                    last_err = Some(Error::Transport {
+                        url: src.to_string(),
+                        detail: "304 Not Modified on an unconditional request".to_string(),
+                    });
+                }
                 Ok(fetched) => {
-                    return self.commit_result(key, req, src, fetched, prior.as_ref(), staging);
+                    return self.commit_result(key, req, fetched, prior, staging, had_blob);
                 }
                 Err(e) => {
                     all_not_found &= e.is_not_found();
@@ -355,29 +410,34 @@ impl Cache {
         &self,
         key: &str,
         req: &FetchRequest,
-        chosen_url: &str,
-        // As returned by `fetch_hashed`: the fetch outcome plus the sha256 the
-        // transport hashed in transit (when it did).
-        fetched: (FetchResult, Option<String>),
-        prior: Option<&Manifest>,
+        fetched: ScopedFetch,
+        prior: Option<Manifest>,
         staging: StagingFile,
+        had_blob: bool,
     ) -> Result<CachedBlob> {
-        let (result, sha_in_transit) = fetched;
+        let ScopedFetch {
+            result,
+            sha_in_transit,
+            validator_url_sha256,
+        } = fetched;
         match result.status {
             FetchStatus::NotModified => {
                 // 304: the existing blob is still valid. Refresh fetched_at +
                 // validators; the staging file drops unused.
                 let path = self
                     .store
-                    .get_blob_hinted(key, &ext_from_url(chosen_url))
+                    .get_blob_hinted(key, &ext_from_url(req.resolved_url))
                     .ok_or_else(|| Error::Integrity {
                         key: key.to_string(),
                         detail: "304 Not Modified but no cached blob present".to_string(),
                     })?;
-                let mut manifest = prior.cloned().ok_or_else(|| Error::Integrity {
+                let mut manifest = prior.ok_or_else(|| Error::Integrity {
                     key: key.to_string(),
                     detail: "304 Not Modified with no prior manifest".to_string(),
                 })?;
+                if self.verify_on_read {
+                    self.verify_integrity(key, &path, &manifest)?;
+                }
                 manifest.fetched_at = now_rfc3339();
                 if result.etag.is_some() {
                     manifest.etag = result.etag.clone();
@@ -416,8 +476,12 @@ impl Cache {
                     }
                 }
 
-                let ext = ext_from_url(chosen_url);
-                let path = self.store.commit_blob(key, staging, &ext)?;
+                if let Some(mut old) = prior {
+                    // An interrupted publish must leave the old validators unusable.
+                    if old.sha256_content != sha && old.validator_url_sha256.take().is_some() {
+                        self.store.put_meta(key, &old)?;
+                    }
+                }
                 let manifest = Manifest {
                     auth_realm: req.auth_realm.map(str::to_string),
                     bytes,
@@ -429,8 +493,15 @@ impl Cache {
                     source_loader: req.source_loader.map(str::to_string),
                     // The manifest records the *canonical* URL, never a mirror.
                     url: req.resolved_url.to_string(),
+                    validator_url_sha256: validator_url_sha256
+                        .filter(|_| result.etag.is_some() || result.last_modified.is_some()),
                 };
-                self.store.put_meta(key, &manifest)?;
+                let ext = ext_from_url(req.resolved_url);
+                let path = self
+                    .store
+                    .commit_entry(key, staging, &ext, &manifest, had_blob)?;
+                // A download always wins over an earlier recorded absence.
+                self.store.remove_absent(key)?;
                 Ok(CachedBlob {
                     key: key.to_string(),
                     path,
@@ -488,9 +559,9 @@ fn scheme_of(url: &str) -> Result<&str> {
 /// claims to be. The usual `nei2016` shape has it the other way round anyway: a
 /// remote canonical with a `file://${EARTHSCIDATADIR}` mirror, which this
 /// declines and leaves to the ladder. When the canonical IS the `file://` URL
-/// and mirrors are configured, a missing canonical is not proof of anything
-/// about the blob (a mirror may have served it), so `try_hit` abstains there
-/// rather than re-download from the mirror on every read.
+/// and it is missing or unreadable, `try_hit` re-ingests, mirrors or not: a warm
+/// entry is served only while its source is provably current
+/// (`spec/cache-format.md` §4.1).
 fn local_source_path(url: &str) -> Option<PathBuf> {
     if !scheme_of(url).is_ok_and(|s| s.eq_ignore_ascii_case("file")) {
         return None;

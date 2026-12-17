@@ -234,8 +234,6 @@ impl Error {
         match self {
             Error::NotFound { .. } => true,
             Error::AllMirrorsFailed { not_found, .. } => *not_found,
-            // A missing local path surfaces as an ordinary I/O error.
-            Error::Io { source, .. } => source.kind() == std::io::ErrorKind::NotFound,
             _ => false,
         }
     }

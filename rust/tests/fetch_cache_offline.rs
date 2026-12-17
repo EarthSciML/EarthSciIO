@@ -7,9 +7,9 @@
 // readers, none of which exist on wasm32 (see the crate's module docs).
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -75,6 +75,140 @@ fn file_fetch_caches_then_reads_offline() {
     assert!(miss.is_cache_miss());
 }
 
+#[test]
+fn rust_refreshes_a_legacy_blob_without_a_manifest_in_place() {
+    use earthsciio::store::{LocalStore, Store};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("data.nc");
+    std::fs::write(&source, b"new bytes").unwrap();
+    let url = format!("file://{}", source.display());
+    let key = cache_key(&url);
+    let store = LocalStore::new(tmp.path());
+    // Simulate a writer interrupted after publishing the blob.
+    let legacy = {
+        let _lock = store.lock(&key).unwrap();
+        let staged = store.new_staging().unwrap();
+        std::fs::write(staged.path(), b"old bytes").unwrap();
+        store.commit_blob(&key, staged, "bin").unwrap()
+    };
+
+    let online = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(false)
+        .build()
+        .unwrap();
+    let refreshed = online.fetch(&FetchRequest::new(&url)).unwrap();
+
+    // Julia can already hold this path from an unverified offline read.
+    assert_eq!(std::fs::read(&legacy).unwrap(), b"new bytes");
+    assert_eq!(refreshed.path, legacy);
+    assert!(!legacy.with_extension("nc").exists());
+    assert_eq!(store.get_meta(&key).unwrap(), Some(refreshed.manifest));
+}
+
+#[test]
+fn failed_legacy_cleanup_keeps_the_prior_blob_and_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("data.nc");
+    std::fs::write(&source, b"old").unwrap();
+    let url = format!("file://{}", source.display());
+    let req = FetchRequest::new(&url);
+    let online = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(false)
+        .revalidate_file_sources(true)
+        .build()
+        .unwrap();
+    let old = online.fetch(&req).unwrap();
+
+    // Roll back both the canonical replacement and an earlier legacy removal.
+    let held = old.path.with_extension("bin");
+    std::fs::copy(&old.path, &held).unwrap();
+    let legacy = old.path.with_extension("zz");
+    std::fs::create_dir(&legacy).unwrap();
+    std::fs::write(&source, b"new").unwrap();
+    let err = online.fetch(&req).unwrap_err();
+    assert!(matches!(err, earthsciio::Error::Io { path: Some(path), .. } if path == legacy));
+
+    let offline = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(true)
+        .verify_on_read(true)
+        .build()
+        .unwrap();
+    let retained = offline.fetch(&req).unwrap();
+    assert_eq!(retained.path, old.path);
+    assert_eq!(retained.manifest, old.manifest);
+    assert_eq!(std::fs::read(retained.path).unwrap(), b"old");
+    assert_eq!(std::fs::read(held).unwrap(), b"old");
+}
+
+#[test]
+#[ignore = "requires the Julia environment prepared by cross-language CI"]
+fn julia_then_rust_refresh_keeps_legacy_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("data.nc");
+    let url = format!("file://{}", source.display());
+    let req = FetchRequest::new(&url);
+    let online = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(false)
+        .revalidate_file_sources(true)
+        .build()
+        .unwrap();
+
+    std::fs::write(&source, b"old").unwrap();
+    let julia_project = std::env::var_os("ESIO_JULIA_ENV").expect("set ESIO_JULIA_ENV");
+    let julia = std::process::Command::new("julia")
+        .env("JULIA_PROJECT", julia_project)
+        .args([
+            "--startup-file=no",
+            "-e",
+            r#"
+                using EarthSciIO
+                root, source, url = ARGS
+                store = LocalStore(root)
+                online = Cache(store; offline = false, revalidate_file = true)
+                old = fetch_blob(online, url)
+                legacy = splitext(old.path)[1] * ".bin"
+                mv(old.path, legacy)
+                write(source, "Julia refresh")
+                @assert fetch_blob(online, url).status == :downloaded
+                offline = Cache(store; offline = true, verify = true)
+                held = fetch_blob(offline, url).path
+                @assert held == legacy
+                print(held)
+            "#,
+            "--",
+        ])
+        .arg(tmp.path())
+        .arg(&source)
+        .arg(&url)
+        .output()
+        .unwrap();
+    assert!(
+        julia.status.success(),
+        "{}",
+        String::from_utf8_lossy(&julia.stderr)
+    );
+    let held = std::path::PathBuf::from(String::from_utf8(julia.stdout).unwrap());
+    assert_eq!(std::fs::read(&held).unwrap(), b"Julia refresh");
+
+    std::fs::write(&source, b"later Rust refresh").unwrap();
+    let refreshed = online.fetch(&req).unwrap();
+    assert_eq!(std::fs::read(&held).unwrap(), b"later Rust refresh");
+    assert_eq!(refreshed.path, held);
+    assert!(!held.with_extension("nc").exists());
+    let offline = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(true)
+        .verify_on_read(true)
+        .build()
+        .unwrap();
+    assert_eq!(offline.fetch(&req).unwrap().manifest, refreshed.manifest);
+}
+
 // --- http transport (hermetic localhost mock) -------------------------------
 
 /// A tiny HTTP/1.1 server: serves `body` with a fixed `ETag` on a normal GET,
@@ -86,6 +220,7 @@ struct MockServer {
     not_modified: Arc<AtomicUsize>,
     /// The header block of every request received (for assertions).
     requests: Arc<Mutex<Vec<String>>>,
+    redirect_to_b: Arc<AtomicBool>,
 }
 
 fn spawn_mock_server(body: Vec<u8>, etag: &'static str) -> MockServer {
@@ -94,12 +229,22 @@ fn spawn_mock_server(body: Vec<u8>, etag: &'static str) -> MockServer {
     let gets = Arc::new(AtomicUsize::new(0));
     let not_modified = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(Mutex::new(Vec::new()));
+    let redirect_to_b = Arc::new(AtomicBool::new(false));
     let (g, nm, rq) = (gets.clone(), not_modified.clone(), requests.clone());
+    let target = redirect_to_b.clone();
 
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
-            handle_conn(stream, &body, etag, &g, &nm, &rq);
+            handle_conn(
+                stream,
+                &body,
+                etag,
+                &g,
+                &nm,
+                &rq,
+                target.load(Ordering::SeqCst),
+            );
         }
     });
 
@@ -108,6 +253,7 @@ fn spawn_mock_server(body: Vec<u8>, etag: &'static str) -> MockServer {
         gets,
         not_modified,
         requests,
+        redirect_to_b,
     }
 }
 
@@ -118,6 +264,7 @@ fn handle_conn(
     gets: &AtomicUsize,
     not_modified: &AtomicUsize,
     requests: &Mutex<Vec<String>>,
+    redirect_to_b: bool,
 ) {
     // Read request headers (until the blank line).
     let mut buf = Vec::new();
@@ -136,6 +283,17 @@ fn handle_conn(
     }
     let req = String::from_utf8_lossy(&buf);
     requests.lock().unwrap().push(req.to_string());
+    if req.starts_with("GET /mirror ") {
+        let target = if redirect_to_b { "/b" } else { "/a" };
+        let response = format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = stream.write_all(response.as_bytes());
+        return;
+    }
+    let body = if req.starts_with("GET /b ") {
+        b"replacement"
+    } else {
+        body
+    };
     let if_none_match = req.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         name.trim()
@@ -300,6 +458,259 @@ fn mirror_failover_falls_through_to_a_working_source() {
         matches!(err, earthsciio::Error::AllMirrorsFailed { .. }),
         "got {err}"
     );
+}
+
+#[test]
+fn failover_fetches_a_mirror_without_another_mirrors_validator() {
+    // Independent origins can use the same ETag for different bodies.
+    let mirror_a = serve_once(
+        b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Length: 6\r\nConnection: close\r\n\r\nfrom A",
+        || {},
+    );
+    let b = spawn_mock_server(b"from B".to_vec(), "\"v1\"");
+    let mirror_b = format!("http://127.0.0.1:{}/x.bin", b.port);
+    let tmp = tempfile::tempdir().unwrap();
+    let canonical = format!("file://{}/missing.nc", tmp.path().display());
+    let cache = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(false)
+        .build()
+        .unwrap();
+    let mirrors = [mirror_a.as_str(), mirror_b.as_str()];
+    let request = FetchRequest::new(&canonical).mirrors(&mirrors);
+    let first = cache.fetch(&request).unwrap();
+    assert_eq!(std::fs::read(first.path).unwrap(), b"from A");
+    let second = cache.fetch(&request).unwrap();
+    assert_eq!(std::fs::read(&second.path).unwrap(), b"from B");
+    assert_eq!(
+        second.manifest.validator_url_sha256,
+        Some(cache_key(&format!(
+            "earthsciio-validator-url-v1:{mirror_b}"
+        )))
+    );
+    let third = cache.fetch(&request).unwrap();
+    assert_eq!(std::fs::read(&third.path).unwrap(), b"from B");
+    assert_eq!(b.gets.load(Ordering::SeqCst), 1);
+    assert_eq!(b.not_modified.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn redirect_validators_follow_the_serving_url() {
+    use earthsciio::store::{LocalStore, Store};
+    use earthsciio::transport::HttpTransport;
+
+    let server = spawn_mock_server(b"original".to_vec(), "\"v1\"");
+    let root = tempfile::tempdir().unwrap();
+    let canonical = format!("file://{}/missing.nc", root.path().display());
+    let mirror = format!("http://127.0.0.1:{}/mirror", server.port);
+    let mirrors = [mirror.as_str()];
+    let req = FetchRequest::new(&canonical).mirrors(&mirrors);
+    let cache = Cache::builder()
+        .data_dir(root.path())
+        .offline(false)
+        .register_transport(Arc::new(
+            HttpTransport::with_client_builder(
+                reqwest::blocking::Client::builder().user_agent("scoped-redirect-test"),
+            )
+            .unwrap(),
+        ))
+        .build()
+        .unwrap();
+
+    let first = cache.fetch(&req).unwrap();
+    assert_eq!(std::fs::read(first.path).unwrap(), b"original");
+    cache.fetch(&req).unwrap();
+    assert_eq!(server.not_modified.load(Ordering::SeqCst), 1);
+
+    server.redirect_to_b.store(true, Ordering::SeqCst);
+    let retargeted = cache.fetch(&req).unwrap();
+    assert_eq!(std::fs::read(retargeted.path).unwrap(), b"replacement");
+    cache.fetch(&req).unwrap();
+    assert_eq!(server.not_modified.load(Ordering::SeqCst), 2);
+
+    let mut legacy = retargeted.manifest;
+    legacy.validator_url_sha256 = Some(cache_key(&mirror));
+    LocalStore::new(root.path())
+        .put_meta(&retargeted.key, &legacy)
+        .unwrap();
+    cache.fetch(&req).unwrap();
+    assert_eq!(server.gets.load(Ordering::SeqCst), 3);
+
+    let requests = server.requests.lock().unwrap();
+    assert!(requests
+        .iter()
+        .all(|request| request.contains("scoped-redirect-test")));
+    let conditional_paths: Vec<_> = requests
+        .iter()
+        .filter(|request| request.to_ascii_lowercase().contains("if-none-match:"))
+        .map(|request| request.split_whitespace().nth(1).unwrap())
+        .collect();
+    assert_eq!(conditional_paths, ["/a", "/b"]);
+}
+
+#[test]
+fn mirror_refresh_removes_legacy_suffix_alongside_canonical_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("data.nc");
+    std::fs::write(&source, b"legacy").unwrap();
+    let canonical = format!("file://{}", source.display());
+    let cache = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(false)
+        .build()
+        .unwrap();
+    let old = cache.fetch(&FetchRequest::new(&canonical)).unwrap();
+    let legacy = old.path.with_extension("bin");
+    std::fs::copy(&old.path, &legacy).unwrap();
+    std::fs::remove_file(source).unwrap();
+
+    let server = spawn_mock_server(b"current".to_vec(), "\"v1\"");
+    let mirror = format!("http://127.0.0.1:{}/data.bin", server.port);
+    let mirrors = [mirror.as_str()];
+    let req = FetchRequest::new(&canonical).mirrors(&mirrors);
+    cache.fetch(&req).unwrap();
+    let reused = cache.fetch(&req).unwrap();
+    assert_eq!(server.not_modified.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read(reused.path).unwrap(), b"current");
+    assert!(!legacy.exists());
+}
+
+#[test]
+fn mirror_304_verifies_cached_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let canonical = format!("file://{}/missing.nc", tmp.path().display());
+    let server = spawn_mock_server(b"current".to_vec(), "\"v1\"");
+    let mirror = format!("http://127.0.0.1:{}/data.nc", server.port);
+    let mirrors = [mirror.as_str()];
+    let req = FetchRequest::new(&canonical).mirrors(&mirrors);
+    let cache = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(false)
+        .verify_on_read(true)
+        .build()
+        .unwrap();
+    let first = cache.fetch(&req).unwrap();
+    std::fs::write(first.path, b"corrupt").unwrap();
+
+    let err = cache.fetch(&req).unwrap_err();
+    assert!(matches!(err, earthsciio::Error::Integrity { .. }));
+    assert_eq!(server.not_modified.load(Ordering::SeqCst), 1);
+}
+
+fn serve_once(reply: &'static [u8], before_reply: impl FnOnce() + Send + 'static) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = BufReader::new(&mut stream);
+        let mut line = String::new();
+        while request.read_line(&mut line).unwrap() != 0 && line != "\r\n" {
+            line.clear();
+        }
+        before_reply();
+        stream.write_all(reply).unwrap();
+    });
+    format!("http://{addr}/x.nc")
+}
+
+#[test]
+fn missing_staging_directory_does_not_record_source_absence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let staging = tmp.path().join("v1/tmp");
+    let url = serve_once(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx",
+        move || {
+            std::fs::remove_dir_all(staging).unwrap();
+        },
+    );
+    let cache = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(false)
+        .build()
+        .unwrap();
+    let request = FetchRequest::new(&url).record_absence(true);
+    let err = cache.fetch(&request).unwrap_err();
+    assert!(!tmp.path().join("v1/tmp").exists());
+    assert!(!err.is_not_found(), "the origin returned 200: {err}");
+    assert!(cache
+        .store()
+        .get_absent(&cache_key(&url))
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn absence_markers_omit_signed_mirror_urls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let canonical = format!("file://{}/missing.nc", tmp.path().display());
+    let url = serve_once(
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+        || {},
+    );
+    let mirror = format!("{url}?signature=synthetic-secret");
+    let cache = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(false)
+        .build()
+        .unwrap();
+    let mirrors = [mirror.as_str()];
+    let request = FetchRequest::new(&canonical)
+        .mirrors(&mirrors)
+        .record_absence(true);
+    assert!(cache.fetch(&request).unwrap_err().is_not_found());
+    let marker = cache
+        .store()
+        .get_absent(&cache_key(&canonical))
+        .unwrap()
+        .unwrap();
+    assert_eq!(marker.url, canonical);
+    assert!(!marker.reason.contains("synthetic-secret"));
+}
+
+/// Accept one request on a fresh port, record its head, and reply.
+fn record_once(reply: String) -> (String, std::thread::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut head = String::new();
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() != 0 && line != "\r\n" {
+            head.push_str(&line);
+            line.clear();
+        }
+        stream.write_all(reply.as_bytes()).unwrap();
+        head
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[test]
+fn cross_origin_redirects_never_send_the_signed_url_as_referer() {
+    use earthsciio::transport::HttpTransport;
+
+    let (target, target_head) =
+        record_once("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata".to_string());
+    let (origin, _) = record_once(format!(
+        "HTTP/1.1 302 Found\r\nLocation: {target}/data.nc\r\nContent-Length: 0\r\n\r\n"
+    ));
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(false)
+        .register_transport(Arc::new(
+            HttpTransport::with_client_builder(reqwest::blocking::Client::builder().referer(false))
+                .unwrap(),
+        ))
+        .build()
+        .unwrap();
+    let url = format!("{origin}/data.nc?signature=synthetic-secret");
+    let blob = cache.fetch(&FetchRequest::new(&url)).unwrap();
+    assert_eq!(std::fs::read(blob.path).unwrap(), b"data");
+    let head = target_head.join().unwrap().to_ascii_lowercase();
+    assert!(!head.contains("referer:"), "{head}");
+    assert!(!head.contains("synthetic-secret"), "{head}");
 }
 
 // --- auth seam through the http transport -----------------------------------

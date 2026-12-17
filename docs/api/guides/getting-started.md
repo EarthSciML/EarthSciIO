@@ -29,6 +29,18 @@ hermetic.
 
 <!-- example: offline -->
 
+Use offline mode on any machine that cannot see the data sources, such as
+compute nodes without the filesystem the cache was filled from. Online, a cached
+copy of a `file://` source is served only when the source file is there and
+unchanged; if the source is missing or cannot be read, the read fails instead of
+returning the old copy. Offline, the cache is the only source and is served
+as-is.
+
+A Zarr store read online once can be read offline afterwards, including chunks
+the store never wrote: the cache records that the store reported them absent,
+and offline they read as the array's `fill_value`. A chunk that was never read
+online is a cache miss offline, never `fill_value`.
+
 ## Choose the cache location
 
 The cache root defaults to `$EARTHSCIDATADIR`; the constructors take an explicit

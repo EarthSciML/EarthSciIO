@@ -260,6 +260,26 @@ def test_interp_bracket_end_clamp_degenerates(cache):
     assert t0 == pytest.approx(t1)  # degenerate bracket => downstream weight clamps
 
 
+@pytest.mark.needs_format("netcdf")
+def test_interp_bracket_unreadable_successor_file_is_a_read_failure(cache):
+    # The successor's file (hours 2-3) is declared (no `end`) but is not in the
+    # offline cache. That is a read failure, never an end of data: the bracket
+    # must not hold the floor record as both ends (esm-spec §8.2.1).
+    missing = "https://data.earthsci.dev/era5/2018/11/absent.nc"
+
+    def url(anchor):
+        return ERA5_URL if anchor < _utc(2) else missing
+
+    temporal = SourceTemporal(
+        start=START, frequency=HOUR, file_period=2 * HOUR, records_per_sample=2
+    )
+    p = Provider(DataSource("era5", "netcdf", url, temporal=temporal), cache)
+    assert p.refresh(_utc(0))["t2m"].shape == (2, 3, 3)  # successor in the same file
+    with pytest.raises(CacheMiss) as err:
+        p.refresh(_utc(1))
+    assert err.value.resolved_url == missing
+
+
 def test_interp_rejects_bad_records_per_sample():
     with pytest.raises(ValueError):
         SourceTemporal(start=START, frequency=HOUR, file_period=HOUR, records_per_sample=3)

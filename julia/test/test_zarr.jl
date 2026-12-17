@@ -339,11 +339,10 @@ function _zarr_gather_read(cache, base, arr, axes_spec)
     ]
     buffers = Dict{NTuple{ndim, Int}, Any}()
     for ck in EarthSciIO._needed_chunks(sel, meta.chunks)
-        raw = EarthSciIO._fetch_bytes_optional(
+        raw = EarthSciIO._fetch_bytes(
             cache, "$base/$arr/" * EarthSciIO._chunk_key(ck, meta.dim_sep)
         )
-        buffers[ck] = raw === nothing ? nothing :
-            EarthSciIO._chunk_array(meta, EarthSciIO._decompress(meta, raw))
+        buffers[ck] = EarthSciIO._chunk_array(meta, EarthSciIO._decompress(meta, raw))
     end
     return EarthSciIO._assemble(sel, meta, buffers)
 end
@@ -380,12 +379,10 @@ const ZSCAT = "s3://earthsci-fixtures/scatter-mini.zarr"
 
 # A many-chunk store: (1, NCH*ROWS, NCOL) f8 in (1, ROWS, NCOL) chunks, so the
 # selection below spans every chunk and no single chunk can serve two output
-# rows' worth of the answer. Chunk NCH-8's object is deliberately ABSENT (its
-# cells must keep fill_value under BOTH paths). Element (0,j,k) = j*10_000 + k,
-# exact in Float64, so every decoded value is self-checking.
+# rows' worth of the answer. Element (0,j,k) = j*10_000 + k, exact in Float64,
+# so every decoded value is self-checking.
 const ZS_NCH, ZS_ROWS, ZS_NCOL = 40, 50, 2000
 const ZS_CHUNKBYTES = ZS_ROWS * ZS_NCOL * 8          # 800_000 B decompressed
-const ZS_ABSENT = 7
 
 function _z_scatter_store(root)
     objs = Dict{String, Vector{UInt8}}()
@@ -399,7 +396,6 @@ function _z_scatter_store(root)
         )
     )
     for c in 0:(ZS_NCH - 1)
-        c == ZS_ABSENT && continue                   # absent object -> fill_value
         a = Array{Float64}(undef, 1, ZS_ROWS, ZS_NCOL)
         for j in 0:(ZS_ROWS - 1), k in 0:(ZS_NCOL - 1)
             a[1, j + 1, k + 1] = (c * ZS_ROWS + j) * 10_000 + k
@@ -433,17 +429,14 @@ end
     @test eltype(got) == eltype(ref) == Float64
     @test reinterpret(UInt64, vec(got)) == reinterpret(UInt64, vec(ref))
 
-    # (2) the values are the ones the store encodes, and the ABSENT chunk's cells
-    #     kept fill_value 0.0 (never NaN) under the scatter.
+    # (2) the values are the ones the store encodes.
     values_ok = true
     for c in 0:(ZS_NCH - 1)
-        c == ZS_ABSENT && continue
         for k in 0:(ZS_NCOL - 1)
             values_ok &= got[1, c + 1, k + 1] == (c * ZS_ROWS + 3) * 10_000 + k
         end
     end
     @test values_ok
-    @test all(iszero, got[1, ZS_ABSENT + 1, :])
     @test !any(isnan, got)
 
     # (3) the peak-memory contract. `store.live` is the live heap at each object
@@ -455,6 +448,128 @@ end
     @test gather_span > 20 * ZS_CHUNKBYTES        # old path really did pin them all
     @test scatter_span < 4 * ZS_CHUNKBYTES        # new path holds O(1) chunks
     @test scatter_span < gather_span ÷ 5
+end
+
+@testset "zarr: a chunk the offline cache lacks is a read failure, never fill_value" begin
+    # Offline, a chunk the cache does not hold says only that it was never
+    # cached, not that the store left it unwritten: filling it with fill_value
+    # would hand the consumer values it cannot tell from data (esm-spec §8.2.1).
+    base = "s3://earthsci-fixtures/gap.zarr"
+    objs = Dict{String, Vector{UInt8}}(
+        "$base/g/.zarray" => _z_zarray((4,), (2,), "<f8"),     # 2 chunks
+        "$base/g/.zattrs" =>
+            Vector{UInt8}(codeunits(JSON.json(Dict("_ARRAY_DIMENSIONS" => ["c"])))),
+        "$base/g/0" => _z_encode([5.0, 6.0]),
+        # chunk "1" not in the cache
+    )
+    cache = Cache(_z_populate(mktempdir(), objs); offline = true, verify = true)
+    err = try
+        read_store(ZarrReader(), cache, base; variables = ["g"])
+        nothing
+    catch e
+        e
+    end
+    @test err isa CacheMiss
+    @test err.url == "$base/g/1"
+    # A selection that needs only the cached chunk still reads.
+    got = read_store(
+        ZarrReader(), cache, base;
+        variables = ["g"], select = Dict("axes" => Any[Dict("slice" => [0, 2])])
+    ).variables["g"].data
+    @test got == [5.0, 6.0]
+end
+
+# A 2-chunk v2 array on local disk whose chunk "1" was never written.
+function _z_sparse_file_store(dir)
+    arr = joinpath(dir, "sparse.zarr", "g")
+    mkpath(arr)
+    write(joinpath(arr, ".zarray"), _z_zarray((4,), (2,), "<f8"))
+    write(joinpath(arr, ".zattrs"), JSON.json(Dict("_ARRAY_DIMENSIONS" => ["c"])))
+    write(joinpath(arr, "0"), _z_encode([5.0, 6.0]))
+    return arr, string("file://", joinpath(dir, "sparse.zarr"))
+end
+_z_read_g(cache, base) = vec(read_store(ZarrReader(), cache, base; variables = ["g"]).variables["g"].data)
+
+@testset "zarr: a chunk the store reports absent reads as fill_value" begin
+    dir = mktempdir()
+    _, base = _z_sparse_file_store(dir)
+    @test _z_read_g(Cache(LocalStore(joinpath(dir, "cache")); offline = false), base) ==
+        [5.0, 6.0, 0.0, 0.0]
+end
+
+@testset "invalid local chunk paths are read failures" begin
+    dir = mktempdir()
+    arr, base = _z_sparse_file_store(dir)
+    root = joinpath(dir, "cache")
+    mkdir(joinpath(arr, "1"))
+    online = Cache(LocalStore(root); offline = false)
+    @test_throws ErrorException _z_read_g(online, base)
+    offline = Cache(LocalStore(root); offline = true)
+    @test_throws CacheMiss _z_read_g(offline, base)
+
+    # Obstruct a v3-style shard key above its immediate parent.
+    write(joinpath(arr, "c"), b"obstruction")
+    shard = "$base/g/c/0/0"
+    @test_throws Base.IOError fetch_blob(online, shard; record_absence = true)
+    @test_throws CacheMiss fetch_blob(offline, shard; record_absence = true)
+end
+
+@testset "failed absence publication leaves a cache miss" begin
+    dir = mktempdir()
+    arr, base = _z_sparse_file_store(dir)
+    root = joinpath(dir, "cache")
+    chunk = joinpath(arr, "1")
+    write(chunk, _z_encode([7.0, 8.0]))
+    online = Cache(LocalStore(root); offline = false)
+    @test _z_read_g(online, base) == [5.0, 6.0, 7.0, 8.0]
+    rm(chunk)
+
+    marker = joinpath(root, "v1", "absent", cache_key("$base/g/1") * ".json")
+    mkpath(marker)
+    # Older Julia versions fall back to cp when rename fails.
+    @test_throws Union{Base.IOError, ArgumentError} _z_read_g(online, base)
+    @test_throws CacheMiss _z_read_g(Cache(LocalStore(root); offline = true), base)
+end
+
+@testset "zarr: a sparse store warmed online reads offline (absence markers)" begin
+    # The absent chunk is recorded while online (spec/cache-format.md §3.1), so
+    # offline it still reads as fill_value instead of as a cache miss.
+    dir = mktempdir()
+    arr, base = _z_sparse_file_store(dir)
+    root = joinpath(dir, "cache")
+    @test _z_read_g(Cache(LocalStore(root); offline = false), base) == [5.0, 6.0, 0.0, 0.0]
+    marker = joinpath(root, "v1", "absent", cache_key("$base/g/1") * ".json")
+    @test isfile(marker)
+    doc = JSON.parsefile(marker)
+    @test doc["schema"] == "earthsciio/absent/v1"
+    @test doc["url"] == "$base/g/1"
+    @test doc["reason"] == "no such file"
+
+    rm(joinpath(dir, "sparse.zarr"); recursive = true)   # offline never asks
+    @test _z_read_g(Cache(LocalStore(root); offline = true), base) == [5.0, 6.0, 0.0, 0.0]
+end
+
+@testset "zarr: a stale marker is handled like a stale data entry" begin
+    # Offline a marker is served as recorded, as a stale blob is; online it is
+    # never trusted, so a chunk written since is read and replaces it. And a
+    # cached chunk the store has since lost becomes a marker, its blob dropped.
+    dir = mktempdir()
+    arr, base = _z_sparse_file_store(dir)
+    root = joinpath(dir, "cache")
+    online = Cache(LocalStore(root); offline = false)
+    offline = Cache(LocalStore(root); offline = true)
+    marker = joinpath(root, "v1", "absent", cache_key("$base/g/1") * ".json")
+    _z_read_g(online, base)
+    write(joinpath(arr, "1"), _z_encode([7.0, 8.0]))
+    @test _z_read_g(offline, base) == [5.0, 6.0, 0.0, 0.0]     # as recorded
+    @test _z_read_g(online, base) == [5.0, 6.0, 7.0, 8.0]      # asks the store again
+    @test !isfile(marker)                                      # a download replaces it
+    @test _z_read_g(offline, base) == [5.0, 6.0, 7.0, 8.0]
+
+    rm(joinpath(arr, "1"))                                     # lost again
+    @test _z_read_g(online, base) == [5.0, 6.0, 0.0, 0.0]
+    @test isfile(marker)
+    @test _z_read_g(offline, base) == [5.0, 6.0, 0.0, 0.0]     # the old blob was dropped
 end
 
 @testset "zarr: per-call select on a non-store reader is a clear error" begin

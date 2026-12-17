@@ -10,7 +10,10 @@ struct FetchResult
     etag::Union{String, Nothing}
     last_modified::Union{String, Nothing}
     bytes_written::Int
+    validator_url_sha256::Union{String, Nothing}
 end
+FetchResult(status, etag, last_modified, bytes_written) =
+    FetchResult(status, etag, last_modified, bytes_written, nothing)
 
 # --- auth seam --------------------------------------------------------------
 # Pluggable per-realm credential resolver, injected into the transport. The
@@ -110,6 +113,78 @@ is handled at the call site (the cache tries mirror URLs in order)."""
 struct HttpTransport <: Transport end
 schemes(::HttpTransport) = ["http", "https"]
 
+_http_origin(uri) = (
+    lowercase(uri.scheme), lowercase(uri.host),
+    isempty(uri.port) ? (lowercase(uri.scheme) == "https" ? "443" : "80") : uri.port,
+)
+
+# libcurl's effective URL includes the slash for a bare HTTP origin.
+_http_target(uri) = string(isempty(uri.path) ? URI(uri; path = "/") : uri)
+
+function _with_single_hop_downloader(f, base)
+    # Keep cookies in memory for this redirect chain and use the existing
+    # connection pool. Each request closes its easy handle before the next hop.
+    curl = Downloads.Curl
+    share = curl.curl_share_init()
+    share == C_NULL && error("could not allocate a curl cookie share")
+    try
+        # The generated wrapper passes its variadic argument as Any. This
+        # option expects a C int, so call it with that signature.
+        result = ccall(
+            (:curl_share_setopt, Downloads.Curl.LibCURL.libcurl), Cuint,
+            (Ptr{Cvoid}, Cuint, Cint...), share, curl.CURLSHOPT_SHARE, curl.CURL_LOCK_DATA_COOKIE
+        )
+        result == curl.CURLSHE_OK || error("could not enable curl cookie sharing")
+        downloader = Downloads.Downloader(base.multi)
+        downloader.ca_roots = base.ca_roots
+        downloader.easy_hook = (easy, info) -> begin
+            base.easy_hook(easy, info)
+            curl.setopt(easy, curl.CURLOPT_FOLLOWLOCATION, false)
+            curl.setopt(easy, curl.CURLOPT_SHARE, share)
+        end
+        return f(downloader)
+    finally
+        curl.curl_share_cleanup(share)
+    end
+end
+
+function _http_request(url, dest, headers, conditional, deadline)
+    et = get(conditional, :etag, nothing)
+    lm = get(conditional, :last_modified, nothing)
+    request(target, request_headers, downloader) = Downloads.request(
+        target; method = "GET", output = dest, headers = request_headers, throw = false,
+        timeout = max(deadline - time(), 0.001), downloader = downloader
+    )
+    base = _http_downloader()
+    et === nothing && lm === nothing && return request(url, headers, base), false
+
+    initial = _http_target(URI(url))
+    scope = get(conditional, :validator_url_sha256, _validator_url_key(initial))
+    return _with_single_hop_downloader(base) do downloader
+        target = initial
+        hop_headers = headers
+        for hop in 0:50
+            matched = _validator_url_key(target) == scope
+            request_headers = copy(hop_headers)
+            matched && et !== nothing && push!(request_headers, "If-None-Match" => et)
+            matched && lm !== nothing && push!(request_headers, "If-Modified-Since" => lm)
+            response = request(target, request_headers, downloader)
+            response isa Downloads.Response || return response, false
+            location = 300 <= response.status < 400 && response.status != 304 ?
+                _header(response, "location") : nothing
+            location === nothing && return response, matched && _validator_url_key(response.url) == scope
+            hop == 50 && error("too many HTTP redirects for $url")
+            previous = URI(response.url)
+            next = resolvereference(previous, URI(location))
+            lowercase(next.scheme) in ("http", "https") || error("invalid HTTP redirect scheme for $url")
+            if _http_origin(next) != _http_origin(previous)
+                hop_headers = filter(h -> lowercase(first(h)) ∉ ("authorization", "cookie"), hop_headers)
+            end
+            target = _http_target(next)
+        end
+    end
+end
+
 function fetch!(
         ::HttpTransport, url::AbstractString, dest::AbstractString;
         conditional = NamedTuple(), auth::AuthResolver = NoAuth(),
@@ -119,8 +194,6 @@ function fetch!(
     append!(headers, auth_headers(auth, url))
     et = get(conditional, :etag, nothing)
     lm = get(conditional, :last_modified, nothing)
-    et === nothing || push!(headers, "If-None-Match" => et)
-    lm === nothing || push!(headers, "If-Modified-Since" => lm)
 
     tries = max(1, _http_env_int("EARTHSCIIO_HTTP_RETRIES", 5))
     timeout = Float64(_http_env_int("EARTHSCIIO_HTTP_TIMEOUT", 90))  # per-ATTEMPT cap (s)
@@ -157,17 +230,14 @@ function fetch!(
     budget = max(tmax, tries * timeout)
     deadline = time() + budget
     extensions = 0
-    local resp
+    local resp, sent_validators
     attempt = 0
     while attempt < tries
         attempt += 1
         ok = false
         try
-            resp = Downloads.request(
-                url; method = "GET", output = dest,
-                headers = headers, throw = false,
-                timeout = min(timeout, max(deadline - time(), 0.001)),
-                downloader = _http_downloader()
+            resp, sent_validators = _http_request(
+                url, dest, headers, conditional, min(deadline, time() + timeout)
             )
             # CRITICAL: with `throw=false`, a transport failure (stall abort, connect
             # timeout, or a Downloads-level `timeout` cancelling a lost-wakeup
@@ -217,12 +287,17 @@ function fetch!(
         sleep(min(2.0^(attempt - 1), 10.0))   # partial `dest` truncated by next open
     end
     if resp.status == 304
-        return FetchResult(:not_modified, et, lm, 0)
+        sent_validators || error("304 Not Modified on an unconditional request for $url")
+        return FetchResult(:not_modified, et, lm, 0, _validator_url_key(resp.url))
     elseif 200 <= resp.status < 300
         return FetchResult(
             :downloaded, _header(resp, "etag"),
-            _header(resp, "last-modified"), filesize(dest)
+            _header(resp, "last-modified"), filesize(dest), _validator_url_key(resp.url)
         )
+    elseif resp.status in (404, 410)
+        # A definitive absence, distinct from every other failure (a store-backed
+        # read turns it into "object absent"; spec/cache-format.md §3.1).
+        throw(SourceNotFound(String(url), "HTTP $(resp.status)"))
     else
         error("http transport: GET $url returned HTTP status $(resp.status)")
     end
@@ -249,7 +324,21 @@ function fetch!(
         store_read::Bool = false
     )   # a local copy has no timeout to bound
     src = file_url_to_path(url)
-    isfile(src) || error("file transport: source not found: $src (from $url)")
+    st = try
+        info = stat(src)
+        if !ispath(info)
+            # Julia's stat can hide ENOTDIR. Opening with libuv retains the
+            # filesystem error, including for an obstruction above the parent.
+            close(Base.Filesystem.open(src, Base.Filesystem.JL_O_RDONLY))
+            info = stat(src)
+        end
+        info
+    catch err
+        err isa Base.IOError && err.code == Base.UV_ENOENT &&
+            throw(SourceNotFound(String(url), "no such file"))
+        rethrow()
+    end
+    isfile(st) || error("file transport: source is not a regular file: $src (from $url)")
     cp(src, dest; force = true)
     return FetchResult(:downloaded, nothing, nothing, filesize(dest))
 end

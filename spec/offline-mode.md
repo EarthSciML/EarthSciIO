@@ -43,6 +43,21 @@ offline read(resolved_url):
 `CacheMiss` MUST carry the `resolved_url` and `key` so a failure names exactly
 which blob the corpus/cache is missing.
 
+The one exception is an object the source **authoritatively reported absent**
+while the cache was online, recorded as an absence marker
+([cache-format.md §3.1](cache-format.md#31-absence-markers--absentkeyjson)). A
+fetch that asks for markers (the store-backed Zarr reader) gets the
+definitive-absence error there instead of `CacheMiss`, so a sparse store warmed
+online reads offline with `fill_value` in its unwritten chunks. Without a marker
+a miss is a `CacheMiss`, never `fill_value`.
+
+**Offline mode is how to read where the sources are not visible.** Online, a
+warm `file://` entry is served only when its source is present and confirmed
+unchanged ([cache-format.md §4.1](cache-format.md#41-local-file-sources-are-rechecked-against-their-source));
+a missing or unreadable source is a read failure. A cache warmed on a host that
+can see the sources and read on one that cannot (compute nodes without the
+mount) must therefore be read offline.
+
 ---
 
 ## 3. Conditional-GET / TTL revalidation is suppressed

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 from typing import Any
 
 from ..errors import TransportError
@@ -40,10 +41,22 @@ class FileTransport:
         auth: Any | None = None,
     ) -> FetchResult:
         src = file_url_to_path(resolved_url)
-        if not os.path.isfile(src):
+        # Only "no such file" is a definitive absence. Errors examining the
+        # path must propagate so sparse readers do not fill the chunk.
+        try:
+            st = os.stat(src)
+        except FileNotFoundError as exc:
             raise TransportError(
                 f"file transport: source not found: {src} (from {resolved_url})",
                 not_found=True,
+            ) from exc
+        except OSError as exc:
+            raise TransportError(
+                f"file transport: cannot read source {src} (from {resolved_url}): {exc}"
+            ) from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise TransportError(
+                f"file transport: source is not a regular file: {src} (from {resolved_url})"
             )
         try:
             shutil.copyfile(src, os.fspath(dest))

@@ -178,7 +178,7 @@ pub use format::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use key::{cache_key, cache_key_range, sha256_file, sha256_hex};
 #[cfg(not(target_arch = "wasm32"))]
-pub use manifest::{Manifest, MANIFEST_SCHEMA};
+pub use manifest::{AbsentMarker, Manifest, ABSENT_SCHEMA, MANIFEST_SCHEMA};
 #[cfg(not(target_arch = "wasm32"))]
 pub use offline::{is_offline, OFFLINE_ENV};
 #[cfg(not(target_arch = "wasm32"))]

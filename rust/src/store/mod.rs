@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::Result;
-use crate::manifest::Manifest;
+use crate::manifest::{AbsentMarker, Manifest};
 
 /// A staging handle for an in-progress download: a `tmp/<uuid>.part` file on the
 /// **same filesystem** as the blobs, so committing it is an atomic rename rather
@@ -89,8 +89,55 @@ pub trait Store: Send + Sync {
     /// is a debug-only suffix taken from the URL/content-type.
     fn commit_blob(&self, key: &str, staged: StagingFile, ext: &str) -> Result<PathBuf>;
 
+    /// Commit a staged download together with its manifest. A backend that
+    /// can undo a blob replacement keeps the prior blob and manifest
+    /// recoverable as a pair until the manifest is written. `had_blob` is
+    /// `false` only when the caller found no blob for `key` while holding its
+    /// lock, which lets a backend skip searching for older copies.
+    fn commit_entry(
+        &self,
+        key: &str,
+        staged: StagingFile,
+        ext: &str,
+        manifest: &Manifest,
+        had_blob: bool,
+    ) -> Result<PathBuf> {
+        let _ = had_blob;
+        let path = self.commit_blob(key, staged, ext)?;
+        self.put_meta(key, manifest)?;
+        Ok(path)
+    }
+
+    /// Finish or undo an interrupted commit of `key` before a read that does
+    /// not take the lock. A backend without commit journals has nothing to do.
+    fn settle(&self, key: &str) -> Result<()> {
+        let _ = key;
+        Ok(())
+    }
+
     /// Acquire the per-blob advisory lock (blocks until held).
     fn lock(&self, key: &str) -> Result<BlobLock>;
+
+    /// The absence marker for `key` (`spec/cache-format.md` §3.1), if any. A
+    /// store without markers has none, so an offline read of a sparse chunk
+    /// stays a cache miss.
+    fn get_absent(&self, key: &str) -> Result<Option<AbsentMarker>> {
+        let _ = key;
+        Ok(None)
+    }
+
+    /// Record that the source reported `key`'s object absent, and drop the
+    /// key's blob and manifest. A store without markers records nothing.
+    fn put_absent(&self, key: &str, marker: &AbsentMarker) -> Result<()> {
+        let _ = (key, marker);
+        Ok(())
+    }
+
+    /// Remove `key`'s absence marker (a download always wins over it).
+    fn remove_absent(&self, key: &str) -> Result<()> {
+        let _ = key;
+        Ok(())
+    }
 }
 
 /// Store-name → store instance lookup (`spec/registries.md` §3). Swapping the

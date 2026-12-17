@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..cachekey import validator_url_key
 from ..errors import TransportError
 from ..transport import DOWNLOADED, NOT_MODIFIED, FetchResult
 
@@ -32,6 +33,7 @@ class HttpTransport:
 
     NAME = "http"
     SCHEMES = ("http", "https")
+    scopes_validators = True
 
     def schemes(self) -> list[str]:
         return list(self.SCHEMES)
@@ -46,37 +48,52 @@ class HttpTransport:
         import requests  # lazy: offline never reaches here
 
         headers: dict[str, str] = {"User-Agent": _USER_AGENT}
-        if conditional:
-            etag = conditional.get("etag")
-            last_modified = conditional.get("last_modified")
-            if etag:
-                headers["If-None-Match"] = etag
-            if last_modified:
-                headers["If-Modified-Since"] = last_modified
         if auth is not None:
             for name, value in auth.headers():
                 headers[name] = value
 
-        try:
-            resp = requests.get(
-                resolved_url,
-                headers=headers,
-                stream=True,
-                timeout=_TIMEOUT,
-                allow_redirects=True,
+        cond = conditional or {}
+        validators = {
+            name: value
+            for name, value in (
+                ("If-None-Match", cond.get("etag")),
+                ("If-Modified-Since", cond.get("last_modified")),
             )
+            if value
+        }
+        scope = cond.get("validator_url_sha256")
+
+        class ScopedSession(requests.Session):
+            def send(self, request, **kwargs):
+                # Requests copies the previous headers before following a redirect.
+                for name in validators:
+                    request.headers.pop(name, None)
+                if validators and validator_url_key(request.url) == scope:
+                    request.headers.update(validators)
+                return super().send(request, **kwargs)
+
+        try:
+            if validators and scope is None:  # direct transport callers
+                scope = validator_url_key(requests.Request("GET", resolved_url).prepare().url)
+            with ScopedSession() as session:
+                resp = session.get(resolved_url, headers=headers, stream=True, timeout=_TIMEOUT)
         except requests.RequestException as exc:
             raise TransportError(f"http GET failed for {resolved_url}: {exc}") from exc
 
         try:
+            fingerprint = validator_url_key(resp.request.url)
             if resp.status_code == 304:
+                if not validators or fingerprint != scope:
+                    raise TransportError(
+                        f"304 Not Modified on an unconditional request: {resolved_url}"
+                    )
                 # Reuse the validators we sent (the response may omit them).
-                cond = conditional or {}
                 return FetchResult(
                     NOT_MODIFIED,
                     etag=resp.headers.get("ETag") or cond.get("etag"),
                     last_modified=resp.headers.get("Last-Modified") or cond.get("last_modified"),
                     bytes_written=0,
+                    validator_url_sha256=fingerprint,
                 )
             if resp.status_code != 200:
                 # 404/410 are a DEFINITIVE absence: the store answered, and the
@@ -102,6 +119,7 @@ class HttpTransport:
                 etag=etag,
                 last_modified=last_modified,
                 bytes_written=written,
+                validator_url_sha256=fingerprint,
             )
         finally:
             resp.close()

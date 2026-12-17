@@ -177,12 +177,11 @@ fn is_falsey(s: &str) -> bool {
 
 /// What rung 0 learned about the `file://` source behind a cached entry.
 ///
-/// A boolean cannot carry this. "The corpus was deleted", "the corpus was
-/// replaced" and "this host cannot read the corpus" are three different facts,
-/// and `cache::try_hit` acts differently on each — in particular it must not
-/// turn the third into a re-ingest, because a path that is merely unreachable
-/// from this node (no permission, an unmounted filesystem) tells us **nothing**
-/// about whether the bytes changed.
+/// "The corpus was deleted", "the corpus was replaced" and "this host cannot
+/// read the corpus" are three different facts, worth naming apart even though
+/// `cache::try_hit` serves only on [`SourceState::Current`] and re-ingests on
+/// every other verdict: a warm entry is served only while its source is
+/// provably the file that was ingested (esm-spec §8.2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceState {
     /// Byte-for-byte the file the manifest records. Serve the warm blob.
@@ -191,12 +190,13 @@ pub enum SourceState {
     /// and a different hash. Re-ingest.
     Replaced,
     /// Nothing is at that path, or something that is not a regular file is.
-    /// Re-ingest, which lets the transport raise the real absence — unless a
-    /// mirror may have been what served the blob, which is the caller's call.
+    /// Re-ingest, which lets the transport raise the real absence (or a mirror
+    /// serve the bytes).
     Missing,
     /// The source could not be consulted at all: no permission, an I/O error, a
-    /// filesystem that is not mounted here. Nothing was learned, so rung 0
-    /// **abstains** and the entry is served as the ladder above decided.
+    /// filesystem that is not mounted here. Nothing was learned — not a change,
+    /// and not a confirmation either — so the entry is re-ingested and the
+    /// transport reports the read failure.
     Unknown,
 }
 
@@ -205,9 +205,7 @@ pub enum SourceState {
 /// The split that matters is `NotFound` (the file is gone — the report's
 /// sharpest case, and it must stay a loud error) against every other error
 /// (`PermissionDenied`, `NotADirectory`, an I/O failure — this host cannot see
-/// the corpus, which is not evidence that it changed). Warming a cache where
-/// `/corpus` is mounted and reading it where it is not must not be a hard
-/// failure.
+/// the corpus, which is not evidence that it changed, nor that it did not).
 fn stat_source(source: &Path) -> Result<std::fs::Metadata, SourceState> {
     match std::fs::metadata(source) {
         Ok(meta) if meta.is_file() => Ok(meta),
@@ -320,6 +318,12 @@ impl SourceRevalidator {
         }
         let mtime = meta.modified().ok();
         if let Some(sha) = self.remembered(source, meta.len(), mtime) {
+            // Permissions can change without changing the fingerprint.
+            match std::fs::File::open(source) {
+                Ok(_) => (),
+                Err(e) if e.kind() == ErrorKind::NotFound => return SourceState::Missing,
+                Err(_) => return SourceState::Unknown,
+            }
             return verdict(&sha, manifest);
         }
         let hashed_at = std::time::SystemTime::now();
@@ -411,8 +415,7 @@ fn verdict(sha: &str, manifest: &Manifest) -> SourceState {
 /// change:
 ///
 /// * nothing at the path, or not a regular file ⇒ [`SourceState::Missing`];
-/// * the path cannot be read at all ⇒ [`SourceState::Unknown`], and rung 0
-///   abstains rather than claim a change it did not observe;
+/// * the path cannot be read at all ⇒ [`SourceState::Unknown`];
 /// * on-disk length != `manifest.bytes` ⇒ [`SourceState::Replaced`], no hashing;
 /// * `sha256(source)` != `manifest.sha256_content` ⇒ [`SourceState::Replaced`].
 ///   Size alone would not do: a float re-encode, a different simulation year, or
@@ -454,6 +457,7 @@ mod tests {
             sha256_content: "abc123".to_string(),
             source_loader: None,
             url: "https://x/y".to_string(),
+            validator_url_sha256: None,
         }
     }
 
@@ -544,6 +548,7 @@ mod tests {
             sha256_content: crate::key::sha256_hex(body),
             source_loader: None,
             url: "file:///corpus/x.csv".to_string(),
+            validator_url_sha256: None,
         }
     }
 

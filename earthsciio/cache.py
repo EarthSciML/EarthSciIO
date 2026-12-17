@@ -31,8 +31,8 @@ either — offline trades freshness for hermeticity by design
 
 **Mirror failover** behind the ESS ``open_with_fallback`` seam: pass
 ``mirrors=[...]`` and the canonical URL is tried first, then each mirror in
-order; the manifest and key always record the **canonical** URL, never the
-mirror that happened to serve the bytes.
+order. The canonical URL determines the cache key and the manifest's ``url``
+field. A fingerprint of the serving URL scopes stored validators.
 """
 
 from __future__ import annotations
@@ -40,14 +40,14 @@ from __future__ import annotations
 import os
 import pathlib
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from . import validate
 from .auth import coerce_auth
-from .cachekey import cache_key, sha256_file
+from .cachekey import cache_key, sha256_file, validator_url_key
 from .config import resolve_offline, resolve_revalidate_file
 from .errors import CacheMiss, FetchError, IntegrityError, TransportError
-from .manifest import Manifest, utc_now_rfc3339
+from .manifest import AbsentMarker, Manifest, utc_now_rfc3339
 from .registry import store_registry, transport_registry
 from .transport import NOT_MODIFIED, ext_from_url, file_url_to_path, scheme_of
 
@@ -160,6 +160,7 @@ class Cache:
         temporal: validate.Temporal | None = None,
         expected_checksum: str | None = None,
         mirrors: Sequence[str] = (),
+        record_absence: bool = False,
     ) -> CacheEntry:
         """Return a :class:`CacheEntry` for ``resolved_url``, fetching if needed.
 
@@ -169,35 +170,75 @@ class Cache:
         (:mod:`earthsciio.validate`). Raises :class:`CacheMiss` offline on a
         miss, :class:`FetchError` when every candidate fails, or
         :class:`IntegrityError` on a checksum/size mismatch.
+
+        ``record_absence`` opts into absence markers (``spec/cache-format.md``
+        §3.1), for a store-backed reader to which "not found" is an answer (a
+        Zarr chunk never written): online, a definitive absence from every
+        candidate is recorded; offline, a recorded absence raises the same
+        definitive-absence :class:`FetchError` (``not_found`` true) instead of
+        :class:`CacheMiss`.
         """
         key = cache_key(resolved_url)
 
         if self.offline:
-            return self._read_offline(resolved_url, key)
+            return self._read_offline(resolved_url, key, record_absence)
 
         # 1. Hit without a lock (atomic rename makes this safe).
-        hit = self._try_hit(resolved_url, key, temporal, expected_checksum, mirrors)
+        hit = self._try_hit(resolved_url, key, temporal, expected_checksum)
         if hit is not None:
             return hit
 
         # 2. Lock, re-check, download.
         with self.store.lock(key):
-            hit = self._try_hit(resolved_url, key, temporal, expected_checksum, mirrors)
+            hit = self._try_hit(resolved_url, key, temporal, expected_checksum)
             if hit is not None:
                 return hit
-            return self._download(
-                resolved_url,
-                key,
-                source_loader,
-                auth_realm,
-                expected_checksum,
-                list(mirrors),
-            )
+            try:
+                return self._download(
+                    resolved_url,
+                    key,
+                    source_loader,
+                    auth_realm,
+                    expected_checksum,
+                    list(mirrors),
+                )
+            except FetchError as exc:
+                if record_absence and exc.not_found:
+                    self._record_absent(resolved_url, key, exc)
+                raise
+
+    # ------------------------------------------------------- absence markers
+    def _record_absent(self, resolved_url: str, key: str, exc: FetchError) -> None:
+        put = getattr(self.store, "put_absent", None)
+        if put is None:  # a store without markers records nothing (§3.1)
+            return
+        reasons = sorted({_absence_reason(c) for c in exc.causes})
+        put(key, AbsentMarker(resolved_url, utc_now_rfc3339(), "; ".join(reasons)))
+
+    def _recorded_absence(self, resolved_url: str, key: str) -> AbsentMarker | None:
+        get = getattr(self.store, "get_absent", None)
+        marker = get(key) if get is not None else None
+        return marker if marker is not None and marker.url == resolved_url else None
 
     # --------------------------------------------------------------- offline
-    def _read_offline(self, resolved_url: str, key: str) -> CacheEntry:
+    def _read_offline(
+        self, resolved_url: str, key: str, record_absence: bool = False
+    ) -> CacheEntry:
         blob = self.store.get_blob(key)
         if blob is None:
+            marker = self._recorded_absence(resolved_url, key) if record_absence else None
+            if marker is not None:
+                # The source said "not found" when the cache was warmed; offline
+                # that recorded answer stands in for it (spec/cache-format.md §3.1).
+                raise FetchError(
+                    resolved_url,
+                    causes=[
+                        TransportError(
+                            f"recorded absent at {marker.recorded_at} ({marker.reason})",
+                            not_found=True,
+                        )
+                    ],
+                )
             raise CacheMiss(resolved_url, key)
         manifest = self.store.get_meta(key)
         if self.verify and manifest is not None:
@@ -205,9 +246,7 @@ class Cache:
         return CacheEntry(key, blob, manifest, HIT)
 
     # ------------------------------------------------------------- hit check
-    def _try_hit(
-        self, resolved_url, key, temporal, expected_checksum, mirrors=()
-    ) -> CacheEntry | None:
+    def _try_hit(self, resolved_url, key, temporal, expected_checksum) -> CacheEntry | None:
         blob = self.store.get_blob(key)
         if blob is None:
             return None
@@ -226,28 +265,20 @@ class Cache:
             source = local_source_path(resolved_url)
             if source is not None:
                 state = self._revalidator.state(source, manifest)
-                if state == validate.REPLACED:
-                    # A different file at the same path. Re-ingest — this is the
-                    # whole point of the rung.
+                if state != validate.CURRENT:
+                    # Serve the warm entry only when the source is provably
+                    # the file we ingested. Otherwise re-ingest, so the
+                    # transport (or a mirror) does the real read:
+                    #
+                    # REPLACED: a different file at the same path — re-ingesting
+                    # it is the whole point of the rung.
+                    #
+                    # MISSING or UNKNOWN (nothing at the path, or a path that
+                    # cannot be read: no permission, an unmounted filesystem):
+                    # the source cannot vouch for the warm bytes, and serving
+                    # them would hide a read failure behind data the consumer
+                    # cannot tell from a real read (esm-spec §8.2.1).
                     return None
-                if state == validate.MISSING and not mirrors:
-                    # Nothing at the path. Re-ingest so the transport raises the
-                    # real absence: absent must not read as a stale hit.
-                    return None
-                # state is CURRENT (provably the file we ingested), MISSING with
-                # mirrors, or UNKNOWN — all served.
-                #
-                # MISSING with mirrors: the blob may well have come from one of
-                # them, since the manifest records the canonical URL whichever
-                # candidate served it (``_commit``). Re-ingesting would mean a
-                # fresh mirror download on every single read, for ever, with no
-                # hit in between; serving the warm entry is the lesser of those.
-                #
-                # UNKNOWN: the path could not be read at all — no permission, an
-                # unmounted filesystem. That is not evidence the bytes changed,
-                # so rung 0 abstains and the ladder's verdict stands. Warming a
-                # cache where the corpus is visible and reading it where it is
-                # not must not be a hard failure.
         if self.verify:
             self._verify_blob(blob, manifest, key)
         return CacheEntry(key, blob, manifest, HIT)
@@ -257,9 +288,18 @@ class Cache:
         self, resolved_url, key, source_loader, auth_realm, expected_checksum, mirrors
     ) -> CacheEntry:
         prior = self.store.get_meta(key)
-        conditional = None
-        if prior is not None and (prior.etag or prior.last_modified):
-            conditional = {"etag": prior.etag, "last_modified": prior.last_modified}
+        validators = None
+        if (
+            prior is not None
+            and prior.validator_url_sha256 is not None
+            and (not expected_checksum or prior.sha256_content.lower() == expected_checksum.lower())
+            and (prior.etag or prior.last_modified)
+        ):
+            validators = {
+                "etag": prior.etag,
+                "last_modified": prior.last_modified,
+                "validator_url_sha256": prior.validator_url_sha256,
+            }
         # Resolve auth up front: a declared-but-unknown realm is fail-closed.
         resolver = self.auth.resolve(auth_realm)
 
@@ -276,6 +316,13 @@ class Cache:
                 last_err = exc
                 errs.append(exc)
                 continue
+            candidate_hash = validator_url_key(candidate)
+            conditional = None
+            if validators:
+                if getattr(transport, "scopes_validators", False):
+                    conditional = validators
+                elif prior.validator_url_sha256 == candidate_hash:
+                    conditional = {"etag": prior.etag, "last_modified": prior.last_modified}
             # Two attempts at most: the conditional GET, then — only if the store
             # turns out to hold validators without their blob — an unconditional
             # one. Without the retry that state is terminal (the server keeps
@@ -299,6 +346,12 @@ class Cache:
                     failed = True
                     break
                 try:
+                    serving_hash = getattr(result, "validator_url_sha256", None) or candidate_hash
+                    if result.status == NOT_MODIFIED and (
+                        attempt is None or serving_hash != prior.validator_url_sha256
+                    ):
+                        _safe_unlink(staged)
+                        raise _StaleValidators(resolved_url)
                     return self._commit(
                         resolved_url,
                         key,
@@ -307,17 +360,20 @@ class Cache:
                         source_loader,
                         auth_realm,
                         expected_checksum,
+                        serving_hash,
+                        prior,
                     )
                 except _StaleValidators as exc:
                     if attempt is None:  # already unconditional — genuinely broken
-                        last_err = RuntimeError(
-                            "304 Not Modified with no cached blob, even unconditionally"
-                        )
+                        last_err = RuntimeError("304 Not Modified on an unconditional request")
                         errs.append(last_err)
                         failed = True
                         break
                     last_err = exc
                     continue  # retry this same candidate without validators
+                except Exception:
+                    _safe_unlink(staged)
+                    raise
             if failed:
                 continue
 
@@ -332,11 +388,12 @@ class Cache:
         source_loader,
         auth_realm,
         expected_checksum,
+        serving_hash,
+        prior,
     ) -> CacheEntry:
         if result.status == NOT_MODIFIED:
             _safe_unlink(staged)
             blob = self.store.get_blob(key)
-            prior = self.store.get_meta(key)
             if blob is None or prior is None:
                 # Validators survived but the blob did not — a pruned store, a
                 # manual blob eviction, a partially-restored cache. The
@@ -344,11 +401,11 @@ class Cache:
                 # would be permanently unfetchable. Signal the caller to retry
                 # UNCONDITIONALLY rather than failing forever.
                 raise _StaleValidators(resolved_url)
+            if self.verify:
+                self._verify_blob(blob, prior, key)
             # Refresh fetched_at (and any echoed validators); blob/hash unchanged.
-            updated = Manifest(
-                url=prior.url,
-                sha256_content=prior.sha256_content,
-                bytes=prior.bytes,
+            updated = replace(
+                prior,
                 fetched_at=utc_now_rfc3339(),
                 etag=result.etag or prior.etag,
                 last_modified=result.last_modified or prior.last_modified,
@@ -362,7 +419,6 @@ class Cache:
         size = os.path.getsize(staged)
         digest = sha256_file(staged)
         if expected_checksum and digest.lower() != expected_checksum.lower():
-            _safe_unlink(staged)
             raise IntegrityError(
                 f"checksum mismatch for {resolved_url}",
                 key=key,
@@ -370,7 +426,13 @@ class Cache:
                 actual=digest,
             )
         ext = ext_from_url(resolved_url)
+        if prior and prior.validator_url_sha256 and prior.sha256_content != digest:
+            # If publication is interrupted, old validators cannot vouch for new bytes.
+            self.store.put_meta(key, replace(prior, validator_url_sha256=None))
         blob = self.store.put_blob(key, staged, ext)
+        remove_absent = getattr(self.store, "remove_absent", None)
+        if remove_absent is not None:  # a download always wins over an absence
+            remove_absent(key)
         manifest = Manifest(
             url=resolved_url,  # canonical URL, never a mirror
             sha256_content=digest,
@@ -380,6 +442,7 @@ class Cache:
             last_modified=result.last_modified,
             source_loader=source_loader,
             auth_realm=auth_realm,
+            validator_url_sha256=serving_hash if result.etag or result.last_modified else None,
         )
         self.store.put_meta(key, manifest)
         return CacheEntry(key, blob, manifest, DOWNLOADED)
@@ -419,9 +482,9 @@ def local_source_path(resolved_url: str) -> str | None:
     claims to be. The usual ``nei2016`` shape is the other way round anyway: a
     remote canonical with a ``file://${EARTHSCIDATADIR}`` mirror, which this
     declines and leaves to the ladder. When the canonical IS the ``file://`` URL
-    and mirrors are configured, a missing canonical is not proof of anything
-    about the blob (a mirror may have served it), so :meth:`Cache._try_hit`
-    abstains there rather than re-download from the mirror on every read.
+    and it is missing or unreadable, :meth:`Cache._try_hit` re-ingests, mirrors
+    or not: a warm entry is served only while its source is provably current
+    (``spec/cache-format.md`` §4.1).
     """
     try:
         if scheme_of(resolved_url) != "file":
@@ -429,6 +492,11 @@ def local_source_path(resolved_url: str) -> str | None:
         return file_url_to_path(resolved_url)
     except ValueError:
         return None
+
+
+def _absence_reason(exc: BaseException) -> str:
+    status = getattr(exc, "status", None)
+    return f"HTTP {status}" if status is not None else "no such file"
 
 
 def _safe_unlink(path) -> None:

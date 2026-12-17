@@ -49,6 +49,7 @@ $EARTHSCIDATADIR/
   v1/                                       # cache-format version (this spec)
     blobs/<key[:2]>/<key>.<ext>             # the downloaded file
     meta/<key>.json                         # the manifest (§3)
+    absent/<key>.json                       # an absence marker (§3.1)
     locks/<key>.lock                        # per-blob advisory lock (§6)
     tmp/<uuid>.part                         # atomic-rename staging (§6)
 ```
@@ -75,6 +76,7 @@ Schema: [`schemas/manifest.schema.json`](schemas/manifest.schema.json).
 | `url` | string | **yes** | the resolved source URL (its sha256 is `key`) |
 | `etag` | string \| null | yes¹ | HTTP ETag, for conditional GET (`If-None-Match`) |
 | `last_modified` | string \| null | yes¹ | HTTP Last-Modified, for `If-Modified-Since` |
+| `validator_url_sha256` | hex(64) | no | sha256 of `earthsciio-validator-url-v1:` followed by the effective URL that supplied the validators, encoded as UTF-8 |
 | `sha256_content` | hex(64) | **yes** | sha256 of the blob bytes (self-pinned integrity) |
 | `bytes` | int ≥ 0 | **yes** | blob size; MUST equal the on-disk length |
 | `fetched_at` | RFC 3339 UTC | **yes** | when the blob was fetched |
@@ -90,6 +92,82 @@ The manifest maps the bead's required fields directly:
 Credentials are **never** written to the manifest (only the realm name). The
 `.esm` contract carries no cache/auth/checksum fields — those are runtime-only
 and owned here, consistent with the ESS schema's stated intent.
+
+Entries with a missing field or an earlier candidate-only hash can still be
+read. Their next revalidation fetches unconditionally and updates the fingerprint.
+Older Rust readers reject manifests with the field, including during offline reads.
+
+### 3.1 Absence markers — `absent/<key>.json`
+
+A Zarr store encodes a chunk that was never written by **not having the
+object**: the source answers "not found" and the reader fills the region with
+`fill_value`. Online that answer comes from the source. Offline it cannot,
+and a plain cache miss says only that the object was never cached, not that the
+store lacks it — so a miss must stay a read failure (esm-spec §8.2.1). An
+absence marker is how the cache remembers the source's answer, so that a store
+read online once can be read offline afterwards, sparse chunks included.
+
+Schema: [`schemas/absent.schema.json`](schemas/absent.schema.json). Written
+sorted-keys, indent 2, trailing newline, like a manifest:
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `schema` | `"earthsciio/absent/v1"` | **yes** | marker schema tag |
+| `url` | string | **yes** | the resolved (canonical) URL the source reported absent; its sha256 is `key` |
+| `recorded_at` | RFC 3339 UTC | **yes** | when the absence was observed |
+| `reason` | string | **yes** | a bounded diagnostic such as `HTTP 404` or `no such file`, without candidate URLs |
+
+**Only a request that asks for markers reads or writes them.** The store-backed
+Zarr reader asks, for every object it fetches (metadata and chunks alike); no
+other reader does, so a missing whole file is never turned into anything but the
+error it was before. The per-track spelling: Python
+`Cache.fetch(..., record_absence=True)`, Julia
+`fetch_blob(c, url; record_absence = true)`, Rust
+`FetchRequest::new(url).record_absence(true)`.
+
+**Written** online, under the key's lock, when **every** candidate (the canonical
+URL and each mirror) answered with a definitive absence — HTTP 404 or 410, or no
+such file for `file://`. Any other failure (a timeout, a 5xx, a 403, a path that
+cannot be read) leaves existence unknown and writes nothing. Recording a marker
+**deletes the key's blob and manifest** before publishing the marker. If the
+update stops between invalidation and publication, the key is an offline miss.
+The fetch then fails with the definitive-absence error exactly as it would have
+without the marker.
+
+**Removed** whenever a blob is committed for the key: a download always wins over
+an earlier absence.
+
+**Read** only offline. An offline fetch that asks for markers and finds no blob
+for the key consults `absent/<key>.json`; if it is present and its `url` equals
+the requested URL, the fetch fails with the track's **definitive-absence error**
+(Python `FetchError` with `not_found` true, Julia `SourceNotFound`, Rust
+`Error::NotFound`) — the same error the source's own "not found" produces online,
+which the Zarr reader turns into `fill_value`. With neither a blob nor a marker
+the fetch raises `CacheMiss`, as every offline miss does. A blob, when present,
+is served and the marker is not consulted.
+
+**Validity.** A marker is the absence counterpart of a data entry and goes stale
+the same way: the source may later write the object. It is handled as a data
+entry is:
+
+- **Online it is never trusted.** Every online fetch asks the source again,
+  whatever the marker says, so an object written since is downloaded and
+  replaces the marker, and one still absent refreshes it. (A `file://` data
+  entry is rechecked against its source online, §4.1; a marker has no bytes to
+  compare, so the recheck *is* the fetch.)
+- **Offline it is served as recorded**, without a freshness check — exactly as
+  a stale-but-present blob is (offline-mode.md §3). A run that needs objects
+  written since the cache was warmed must read online once.
+
+**Invalidation by hand** deletes `absent/<key>.json` together with the blob and
+manifest (§4).
+
+**Upgrading.** Markers are additive within `v1`; no format bump. A cache written
+by an implementation that predates them has none, so an offline read of a sparse
+chunk it never cached raises `CacheMiss` until the store has been read once
+online by an implementation that records them. An older implementation reading
+a newer cache never looks in `absent/`, so to it a key that has only a marker is
+an ordinary miss.
 
 ---
 
@@ -109,8 +187,10 @@ decided in this order (first applicable wins):
 2. **Declared immutability** — a static loader (no `temporal`) or a closed past
    period (e.g. `file_period:P1D` for a past date) cannot change, so it is a hit
    with **no network access at all**. An implementation MUST NOT revalidate one.
-3. **Conditional GET** — if `etag`/`last_modified` are stored, revalidate with
-   `If-None-Match` / `If-Modified-Since`; `304 Not Modified` ⇒ valid, reuse.
+3. **Revalidation** — if `etag`/`last_modified` are stored, revalidate with
+   `If-None-Match` / `If-Modified-Since`. A `304 Not Modified` validates the
+   cached blob for reuse. Send validators only on a request whose URL matches
+   `validator_url_sha256`, checking each redirect hop before sending it.
 4. **TTL from `temporal`** — a current/incomplete period ⇒ short TTL.
 
 Rules 2 and 3 were previously the other way round, on the reasoning that
@@ -137,7 +217,7 @@ and there is no transport left to re-ingest with.
 - **Invalidation**: bump `v1/` to invalidate everything; delete a single blob on
   hash mismatch; a `cache clear [--loader X] [--before T]` utility (core-track).
   One entry is invalidated by hand by deleting **both** its `blobs/<key>[.ext]`
-  and its `meta/<key>.json`. Deleting only the manifest is NOT enough: a
+  and its `meta/<key>.json` (and its `absent/<key>.json`, if any — §3.1). Deleting only the manifest is NOT enough: a
   manifest-less blob is a miss in Rust and Python but is served on presence
   alone in Julia (§4.1), so the entry would survive in one track and not the
   others. `key` is `sha256` of the resolved URL, so
@@ -158,8 +238,8 @@ documented under *Cost*):
 
 | on disk | state | verdict |
 |---|---|---|
-| nothing there, or not a regular file | `missing` | **re-ingest** (the transport then reports the real absence) — but see *mirrors* below |
-| cannot be read at all (no permission, not mounted here, I/O error) | `unknown` | **abstain** — serve as the ladder above decided |
+| nothing there, or not a regular file | `missing` | **re-ingest** (the transport then reports the real absence, or a mirror serves) |
+| cannot be read at all (no permission, not mounted here, I/O error) | `unknown` | **re-ingest** (the transport then reports the read failure, or a mirror serves) |
 | length != `bytes` | `replaced` | **re-ingest** |
 | length == `bytes` but `sha256(file)` != `sha256_content` | `replaced` | **re-ingest** |
 | length == `bytes` and hash matches | `current` | **hit** — serve the cached blob, re-ingest nothing |
@@ -167,22 +247,27 @@ documented under *Cost*):
 Four states, not a boolean. *Gone*, *changed* and *cannot tell from here* are
 different facts and the caller acts differently on each.
 
-**`unknown` abstains** because a path this host cannot read is not evidence that
-the bytes changed. Only a genuine "no such file" is a deletion; a permission
-error, a path component that is not a directory, or a filesystem that is not
-mounted on this node says nothing about the source. Treating those as stale
-turns an ordinary warm-the-cache-here, read-it-there setup into a hard fetch
-error, which is a worse failure than the one rung 0 exists to prevent — and
-unlike staleness it is loud, so it cannot even be traded for safety.
+**Only `current` is served.** A warm entry is served when the source is
+confirmed to be the file that was ingested, and never when the source cannot be
+read. A source that is absent or unreadable when it is read is a read failure,
+which esm-spec §8.2.1 requires to be reported: it must not be skipped or replaced
+by data the consumer cannot tell from a real read, and a warm copy of bytes the
+source no longer backs is exactly such data. So `missing` and `unknown` both
+re-ingest, and the re-ingest either succeeds from a mirror or fails loudly with
+the transport's own error.
 
-**`missing` with mirrors configured also abstains.** The manifest records the
-canonical URL whichever candidate actually served the bytes (§3), so when the
-canonical is a `file://` URL that was never present on this host, a `missing`
-verdict is not about the blob at all — the blob came from a mirror. Re-ingesting
-there means a fresh mirror download on *every* read, for ever, with no hit in
-between. A canonical that IS present and HAS changed is still `replaced` and is
-still re-ingested, mirrors or no mirrors: configuring a mirror must not silently
-switch the rung off. All three tracks apply this rule.
+Two consequences, both deliberate:
+
+- **A cache warmed where the source is visible and read where it is not** (a
+  filesystem mounted on a login node but not on a compute node) is a fetch error
+  online. A host that must read without its sources runs **offline**
+  ([offline-mode.md](offline-mode.md)), where rung 0 does not run and the cache
+  is the source of record by declaration, not by accident.
+- **A `file://` canonical with mirrors configured** whose file is `missing` or
+  `unknown` retries the mirrors on every read. The mirror that supplied the
+  cached bytes can return `304` when it supplied validators (§4 rule 3).
+
+All three tracks apply this rule.
 
 The hash is required, not optional: a size-only check waves through every
 equal-length edit (a float re-encode, a corrected value, a different scenario
@@ -290,6 +375,20 @@ Multiple polecats/processes share one `/scratch.local` cache, so a fetch is:
    Julia `mkpidlock`, Rust `fs2`, Python `fcntl`/`filelock`), **re-check**
    (another process may have just filled it), download to `tmp/<uuid>.part`,
    verify, **atomically rename** into `blobs/`, then write `meta/<key>.json`.
+   Before replacing a blob with different bytes, clear the old validator
+   provenance so an interrupted write cannot reuse those validators.
+
+During a Rust refresh with duplicate blob slots, the store keeps a rollback
+directory (`blobs/<key[:2]>/.rollback-<key>`) until it publishes the
+replacement, finishes removing duplicates, **and** writes the new manifest. The
+prior blob is hard-linked into the directory, or moved there when the
+filesystem refuses the link, so no copy of its contents is made. If the writer
+exits mid-refresh, the next Rust process to take the key lock restores the
+prior blob slots unless the manifest already changed. A Rust reader that finds
+the rollback directory checks the manifest under a shared, read-only lock.
+If the manifest changed, the reader can use the committed entry and leave
+journal cleanup to the next writer. Otherwise, the reader takes the exclusive
+lock to recover the entry before reading.
 
 The atomic rename is the real guarantee — a reader never sees a partial file
 even without taking the lock. The advisory lock merely prevents redundant

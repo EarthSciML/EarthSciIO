@@ -101,6 +101,19 @@ end
     @test err.key == cache_key(url)
 end
 
+@testset "absence markers omit signed mirror URLs" begin
+    dir = mktempdir()
+    root = joinpath(dir, "cache")
+    canonical = "file://$(joinpath(dir, "missing.nc"))"
+    # A missing local filename that includes the query of a signed URL.
+    mirror = canonical * "?signature=synthetic-secret"
+    c = Cache(LocalStore(root); offline = false)
+    @test_throws SourceNotFound fetch_blob(c, canonical; mirrors = [mirror], record_absence = true)
+    marker = joinpath(root, "v1", "absent", cache_key(canonical) * ".json")
+    @test JSON.parsefile(marker)["url"] == canonical
+    @test !occursin("synthetic-secret", read(marker, String))
+end
+
 @testset "integrity: a tampered cached blob raises IntegrityError (verify=true)" begin
     src = string(tempname(), ".bin")
     write(src, b"the original bytes")
@@ -169,4 +182,65 @@ end
     @test is_offline(c)
     @test c.store isa LocalStore
     @test c.store.root == root
+end
+
+struct ExtOnlyStore <: EarthSciIO.Store
+    inner::LocalStore
+end
+
+EarthSciIO.get_blob(s::ExtOnlyStore, key::AbstractString) = EarthSciIO.get_blob(s.inner, key)
+EarthSciIO.get_meta(s::ExtOnlyStore, key::AbstractString) = EarthSciIO.get_meta(s.inner, key)
+EarthSciIO.staging_path(s::ExtOnlyStore) = EarthSciIO.staging_path(s.inner)
+EarthSciIO.put_blob!(s::ExtOnlyStore, key::AbstractString, staged::AbstractString; ext = "") =
+    EarthSciIO.put_blob!(s.inner, key, staged; ext = ext)
+EarthSciIO.put_meta!(s::ExtOnlyStore, key::AbstractString, m::EarthSciIO.Manifest) =
+    EarthSciIO.put_meta!(s.inner, key, m)
+EarthSciIO.lock_key(f::Function, s::ExtOnlyStore, key::AbstractString) =
+    EarthSciIO.lock_key(f, s.inner, key)
+
+@testset "online fetch supports custom stores with the ext keyword" begin
+    mktempdir() do dir
+        src = joinpath(dir, "source.nc")
+        write(src, b"custom store payload")
+        cache = Cache(ExtOnlyStore(LocalStore(joinpath(dir, "cache"))); offline = false)
+
+        entry = fetch_blob(cache, "file://$src")
+        @test entry.status == :downloaded
+        @test endswith(entry.path, ".nc")
+        @test read(entry.path) == b"custom store payload"
+    end
+end
+
+@testset "put_blob!: lone legacy symlink and first-write hint" begin
+    st = LocalStore(mktempdir())
+    key = cache_key("file:///data.nc")
+    dir = EarthSciIO._blobdir(st, key)
+    mkpath(dir)
+    legacy = joinpath(dir, key * ".bin")
+    # A target under a directory that cannot be traversed stands in for an
+    # unreachable corpus; probing it would throw, lstat does not.
+    locked = mktempdir()
+    symlink(joinpath(locked, "data.nc"), legacy)
+    chmod(locked, 0o000)
+    try
+        staged = EarthSciIO.staging_path(st)
+        write(staged, b"fresh")
+        @test EarthSciIO.put_blob!(st, key, staged; ext = "nc") == legacy
+        @test !islink(legacy)
+        @test read(legacy) == b"fresh"
+    finally
+        chmod(locked, 0o700)
+    end
+
+    # A caller that found no blob under its lock skips the directory scan, so
+    # a stray sibling it never saw is left alone.
+    st2 = LocalStore(mktempdir())
+    dir2 = EarthSciIO._blobdir(st2, key)
+    mkpath(dir2)
+    write(joinpath(dir2, key * ".bin"), b"stray")
+    staged = EarthSciIO.staging_path(st2)
+    write(staged, b"fresh")
+    @test EarthSciIO.put_blob!(st2, key, staged; ext = "nc", had_blob = false) ==
+        joinpath(dir2, key * ".nc")
+    @test isfile(joinpath(dir2, key * ".bin"))
 end

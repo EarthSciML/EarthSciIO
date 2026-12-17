@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://earthsci.dev/earthsciio/schemas/absent.schema.json",
+  "title": "EarthSciIO cache absence marker (absent/<key>.json)",
+  "description": "Records that the source authoritatively reported the object at `url` absent (HTTP 404/410, or no such file for file://). Stored at cache/v1/absent/<sha256(url)>.json; read offline by store-backed Zarr reads, which turn it into fill_value. See spec/cache-format.md §3.1.",
+  "type": "object",
+  "required": ["schema", "url", "recorded_at", "reason"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "earthsciio/absent/v1",
+      "description": "Marker schema tag."
+    },
+    "url": {
+      "type": "string",
+      "description": "The resolved canonical URL the source reported absent. Its sha256 is the cache key."
+    },
+    "recorded_at": {
+      "type": "string",
+      "description": "RFC 3339 UTC instant the absence was observed."
+    },
+    "reason": {
+      "type": "string",
+      "description": "How the absence was reported, e.g. `HTTP 404` or `no such file`. Diagnostic only."
+    }
+  }
+}

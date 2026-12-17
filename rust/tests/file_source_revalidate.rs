@@ -42,6 +42,7 @@ fn manifest_for(src: &Path, body: &[u8]) -> Manifest {
         sha256_content: sha256_hex(body),
         source_loader: None,
         url: format!("file://{}", src.display()),
+        validator_url_sha256: None,
     }
 }
 
@@ -379,17 +380,16 @@ fn blob_integrity_verification_alone_never_sees_a_replaced_source() {
     assert_eq!(served(&fixed, &url), b"new-and-longer");
 }
 
-// --- 9. a source this host cannot READ is not a source that changed ----------
+// --- 9. a source this host cannot READ is a read failure, not a warm hit ------
 
-/// Rung 0 answers `Unknown`, not "stale", when the path cannot be consulted.
-///
-/// Warming a cache where `/corpus` is mounted and reading it where it is not is
-/// an ordinary HPC shape, and it used to work: the entry was served warm. The
-/// first cut of this rung turned every `stat` failure into a re-ingest, which
-/// turned that shape into a hard `AllMirrorsFailed`. Only a genuine `NotFound`
-/// is evidence of a deletion; "permission denied" is evidence of nothing.
+/// Rung 0 answers `Unknown` when the path cannot be consulted, and `Unknown` is
+/// not a confirmation: the warm entry is not served. A source that is
+/// unreadable when it is read is a read failure (esm-spec §8.2.1); serving the
+/// warm copy would hand the consumer bytes the source no longer vouches for. A
+/// host that must read without its sources runs offline
+/// (`spec/cache-format.md` §4.1).
 #[test]
-fn unreadable_source_abstains_and_serves_the_warm_entry() {
+fn unreadable_source_is_a_read_failure() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -408,18 +408,56 @@ fn unreadable_source_abstains_and_serves_the_warm_entry() {
     // Make the path untraversable — the closest a test can get to "that
     // filesystem is not mounted on this node".
     std::fs::set_permissions(&corpus, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| served(&cache, &url)));
+    if std::fs::metadata(&src).is_ok() {
+        // Running as root: the permission cannot be denied.
+        std::fs::set_permissions(&corpus, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let online = cache.fetch(&FetchRequest::new(&url));
+    let offline = Cache::builder()
+        .data_dir(tmp.path().join("cache"))
+        .offline(true)
+        .build()
+        .unwrap()
+        .fetch(&FetchRequest::new(&url))
+        .map(|blob| std::fs::read(blob.path).unwrap());
     std::fs::set_permissions(&corpus, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    assert_eq!(
-        out.expect("an unreadable source must not turn a warm entry into an error"),
-        body
+    let err = online.expect_err("an unreadable source must not be served from the warm entry");
+    assert!(
+        !err.is_not_found(),
+        "unreadable is not a definitive absence: {err}"
     );
     assert_eq!(
         counter.load(Ordering::SeqCst),
-        1,
-        "nothing was re-ingested: rung 0 learned nothing and said so"
+        2,
+        "re-ingested, and the transport reported the failure"
     );
+    // Offline, the cache is the source of record by declaration: served.
+    assert_eq!(offline.unwrap(), body);
+}
+
+#[test]
+fn unreadable_source_with_memoized_digest_is_a_read_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("source.nc");
+    std::fs::write(&src, b"warm-corpus").unwrap();
+    set_mtime(&src, whole_second_now() - 60);
+    let url = format!("file://{}", src.display());
+    let counter = Arc::new(AtomicUsize::new(0));
+    let cache = counting_cache(&tmp.path().join("cache"), &counter);
+    assert_eq!(served(&cache, &url), b"warm-corpus");
+    assert_eq!(served(&cache, &url), b"warm-corpus"); // memoize the digest
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&src).is_ok() {
+        return; // running as root
+    }
+    let err = cache.fetch(&FetchRequest::new(&url)).unwrap_err();
+    assert!(!err.is_not_found(), "unreadable source: {err}");
 }
 
 /// The classification itself, on the three error shapes that matter.
@@ -457,18 +495,14 @@ fn only_a_genuine_absence_reads_as_missing() {
     assert_eq!(state, SourceState::Unknown);
 }
 
-// --- 10. a missing canonical with mirrors is not a per-read re-download ------
+// --- 10. a missing canonical with mirrors is read through the mirrors ---------
 
-/// A `file://` canonical plus a working mirror must still produce cache HITS.
-///
-/// The manifest records the canonical URL whichever candidate served the bytes,
-/// so rung 0 stats a canonical that was never there, finds nothing, and — if it
-/// treated that as stale — would re-download from the mirror on every single
-/// read, for ever, never once hitting. Measured before the fix: 3 fetches for 3
-/// reads. The replaced-in-place protection is NOT given up here; only the
-/// "canonical absent" verdict is, and only when mirrors were supplied.
+/// A `file://` canonical that is not there cannot confirm a warm entry, so every
+/// read goes to the mirrors. The manifest records the canonical URL whichever
+/// candidate served the bytes, so nothing short of a fresh read says whether
+/// those bytes are still what a source holds.
 #[test]
-fn a_missing_canonical_with_mirrors_still_hits() {
+fn a_missing_canonical_with_mirrors_reads_the_mirror() {
     let tmp = tempfile::tempdir().unwrap();
     let canonical = tmp.path().join("never-mounted.nc");
     let canonical_url = format!("file://{}", canonical.display());
@@ -495,13 +529,41 @@ fn a_missing_canonical_with_mirrors_still_hits() {
     }
     assert_eq!(
         mem_fetches.load(Ordering::SeqCst),
-        1,
-        "the mirror must be downloaded ONCE, not once per read"
+        3,
+        "each read is a real read of the mirror"
     );
 }
 
-/// …but a canonical that is really there and really changed is still caught,
-/// mirrors or no mirrors. The abstention above is scoped to *absence*.
+/// A warm entry is never the fallback for a source that is gone: with the
+/// canonical deleted and every mirror failing, the read fails.
+#[test]
+fn a_deleted_canonical_with_a_failing_mirror_is_an_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("x.csv");
+    let url = format!("file://{}", src.display());
+    let mirror = format!(
+        "file://{}",
+        tmp.path().join("mirror-never-there.csv").display()
+    );
+    let mirrors = [mirror.as_str()];
+    let cache = Cache::builder()
+        .data_dir(tmp.path().join("cache"))
+        .offline(false)
+        .build()
+        .unwrap();
+
+    std::fs::write(&src, b"year,value\n2016,1.0\n").unwrap();
+    cache
+        .fetch(&FetchRequest::new(&url).mirrors(&mirrors))
+        .expect("warm");
+    std::fs::remove_file(&src).unwrap();
+    assert!(cache
+        .fetch(&FetchRequest::new(&url).mirrors(&mirrors))
+        .is_err());
+}
+
+/// A canonical that is really there and really changed is caught, mirrors or no
+/// mirrors: configuring a mirror must not switch the recheck off.
 #[test]
 fn mirrors_do_not_excuse_a_replaced_canonical() {
     let tmp = tempfile::tempdir().unwrap();

@@ -21,6 +21,10 @@ pub fn cache_key(resolved_url: &str) -> String {
     hex_lower(&Sha256::digest(resolved_url.as_bytes()))
 }
 
+pub(crate) fn validator_url_key(url: &str) -> String {
+    cache_key(&format!("earthsciio-validator-url-v1:{url}"))
+}
+
 /// Cache key for a byte sub-range request. The spec appends `#bytes=<a>-<b>` to
 /// the URL **before** hashing, so a sub-slice is its own cache entry
 /// (`spec/cache-format.md` §1).

@@ -39,8 +39,21 @@ impl Transport for FileTransport {
         _auth: Option<&dyn AuthResolver>,
     ) -> Result<FetchResult> {
         let src = file_url_to_path(url)?;
-        let bytes_written =
-            std::fs::copy(&src, dest).map_err(|e| Error::io(Some(src.clone()), e))?;
+        let bytes_written = std::fs::copy(&src, dest).map_err(|e| {
+            // `copy` can fail with ENOENT at either end. Confirm absence at
+            // the source before reporting it to sparse readers.
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::fs::metadata(&src)
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+            {
+                Error::NotFound {
+                    url: url.to_string(),
+                    detail: "no such file".to_string(),
+                }
+            } else {
+                Error::io(Some(src.clone()), e)
+            }
+        })?;
         Ok(FetchResult {
             status: FetchStatus::Downloaded,
             etag: None,

@@ -92,6 +92,16 @@
       }
     },
     {
+      "name": "absent_marker",
+      "kind": "type",
+      "tier": "stable",
+      "bindings": {
+        "python": "AbsentMarker",
+        "julia": "AbsentMarker",
+        "rust": "AbsentMarker"
+      }
+    },
+    {
       "name": "temporal",
       "kind": "type",
       "tier": "stable",
@@ -438,6 +448,14 @@
       "bindings": {
         "python": "CacheMiss",
         "julia": "CacheMiss"
+      }
+    },
+    {
+      "name": "source_not_found",
+      "kind": "error",
+      "tier": "stable",
+      "bindings": {
+        "julia": "SourceNotFound"
       }
     },
     {

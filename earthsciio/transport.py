@@ -39,6 +39,7 @@ class FetchResult:
     etag: str | None = None
     last_modified: str | None = None
     bytes_written: int = 0
+    validator_url_sha256: str | None = None
 
     @property
     def not_modified(self) -> bool:

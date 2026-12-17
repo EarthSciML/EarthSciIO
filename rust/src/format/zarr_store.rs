@@ -34,6 +34,7 @@ use {
 };
 
 use crate::cache::{Cache, FetchRequest};
+use crate::error::Error;
 
 /// Drop a `"dimension_separator": null` field from a Zarr **v2** `.zarray` JSON
 /// document (a zarr-python/numcodecs quirk `zarrs` rejects). Returns the input
@@ -163,8 +164,8 @@ impl ReadableStorageTraits for SanitizedV2 {
 ///
 /// The store root is `base_url`; a Zarr `StoreKey` `k` is the object at
 /// `<base_url>/<k>`, fetched (and cached / integrity-checked / lock-coordinated)
-/// through `cache.fetch`. A cache **miss** maps to "key not present" (`Ok(None)`),
-/// exactly as a Zarr store reports an absent chunk/metadata object.
+/// through `cache.fetch`. A definitive absence maps to `Ok(None)`, as does
+/// an offline miss during metadata probing.
 ///
 /// The [`Cache`] is held as an `Arc` (not a borrow) because `zarrs`' `Array`
 /// requires `TStorage: 'static`.
@@ -182,13 +183,19 @@ impl CacheStorage {
         }
     }
 
-    /// Fetch the whole object for `key` (or `None` on a cache miss). The cache is
+    /// Fetch the whole object for `key` (or `None` when it is absent). The cache is
     /// object-granular and content-addressed — there is no server-side byte-range
     /// read — so partial reads slice this whole buffer in memory (see
     /// [`supports_get_partial`](ReadableStorageTraits::supports_get_partial)).
     fn fetch_whole(&self, key: &StoreKey) -> Result<Option<Bytes>, StorageError> {
         let url = format!("{}/{}", self.base, key.as_str());
-        match self.cache.fetch(&FetchRequest::new(&url)) {
+        // Absence markers (`spec/cache-format.md` §3.1): a chunk the store
+        // reports absent while online is recorded, so that offline it still
+        // reads as absent (`fill_value`) instead of as a miss.
+        match self
+            .cache
+            .fetch(&FetchRequest::new(&url).record_absence(true))
+        {
             Ok(blob) => {
                 let data = std::fs::read(&blob.path).map_err(|e| {
                     StorageError::Other(format!(
@@ -207,21 +214,42 @@ impl CacheStorage {
                 };
                 Ok(Some(Bytes::from(data)))
             }
-            // zarr's store contract: a MISSING key is `None`, not an error.
-            // `is_cache_miss` covers the offline path; `is_not_found` covers a
-            // live source that answered 404 / "no such file". Both matter here:
-            // zarrs opens an array by probing the v3 `zarr.json` FIRST and
-            // falling back to the v2 `.zarray`, so raising on that probe makes
-            // every v2 store unreadable ONLINE. (Every existing v2 test runs
-            // `.offline(true)`, which is why only the cache-miss arm existed.)
-            // A timeout or 5xx still errors — reporting absence there would
-            // present a live store as empty.
-            Err(e) if e.is_cache_miss() || e.is_not_found() => Ok(None),
+            // zarr's store contract: a MISSING key is `None`, not an error, and
+            // for a chunk `None` reads as `fill_value`. So only an answer that
+            // the key is absent may be `None`:
+            //
+            // * `is_not_found` — the live source answered 404 / "no such file".
+            //   That is how a Zarr store encodes a chunk that was never written
+            //   (a sparse array), and it is what zarrs' open needs too: it
+            //   probes the v3 `zarr.json` FIRST and falls back to the v2
+            //   `.zarray`, so raising on that probe would make every v2 store
+            //   unreadable online.
+            // * `is_cache_miss` on a METADATA key only. Offline, a miss says
+            //   the object was never cached, not that the store lacks it. For
+            //   the metadata probe that is harmless (an array with no metadata
+            //   at all still fails to open); for a CHUNK it would turn a read
+            //   failure into `fill_value` the consumer cannot tell from data
+            //   (esm-spec §8.2.1), so an offline chunk miss is an error.
+            //
+            // A timeout, 5xx or unreadable file errors too — reporting absence
+            // there would present a live store as empty.
+            Err(e) if e.is_not_found() || (e.is_cache_miss() && is_metadata_key(key)) => Ok(None),
+            Err(e @ Error::CacheMiss { .. }) => Err(std::io::Error::other(e).into()),
             Err(e) => Err(StorageError::Other(format!(
                 "cache fetch of zarr object {url}: {e}"
             ))),
         }
     }
+}
+
+/// A Zarr v2/v3 metadata object (as opposed to a chunk or shard): the only keys
+/// an offline cache miss may report as absent.
+fn is_metadata_key(key: &StoreKey) -> bool {
+    let name = key.as_str().rsplit('/').next().unwrap_or("");
+    matches!(
+        name,
+        "zarr.json" | ".zarray" | ".zattrs" | ".zgroup" | ".zmetadata"
+    )
 }
 
 impl ReadableStorageTraits for CacheStorage {

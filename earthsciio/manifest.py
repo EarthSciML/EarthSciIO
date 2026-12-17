@@ -33,10 +33,11 @@ class Manifest:
     source_loader: str | None = None
     auth_realm: str | None = None
     schema: str = MANIFEST_SCHEMA_TAG
+    validator_url_sha256: str | None = None
 
     def to_dict(self) -> dict:
-        """All nine fields, always present (the key carries ``null`` when N/A)."""
-        return {
+        """The nine base fields, plus validator provenance when known."""
+        obj = {
             "schema": self.schema,
             "url": self.url,
             "etag": self.etag,
@@ -47,6 +48,9 @@ class Manifest:
             "source_loader": self.source_loader,
             "auth_realm": self.auth_realm,
         }
+        if self.validator_url_sha256 is not None:
+            obj["validator_url_sha256"] = self.validator_url_sha256
+        return obj
 
     def to_json(self) -> str:
         """Serialize exactly as the corpus does: sorted keys, indent 2, newline."""
@@ -64,11 +68,49 @@ class Manifest:
             source_loader=obj.get("source_loader"),
             auth_realm=obj.get("auth_realm"),
             schema=obj.get("schema", MANIFEST_SCHEMA_TAG),
+            validator_url_sha256=obj.get("validator_url_sha256"),
         )
 
     @classmethod
     def from_json(cls, text: str) -> Manifest:
         return cls.from_dict(json.loads(text))
+
+
+ABSENT_SCHEMA_TAG = "earthsciio/absent/v1"
+
+
+@dataclass
+class AbsentMarker:
+    """In-memory view of ``absent/<key>.json`` (``spec/cache-format.md`` §3.1):
+    the source authoritatively reported ``url`` absent at ``recorded_at``.
+
+    Schema: ``spec/schemas/absent.schema.json``. Written like a manifest:
+    sorted keys, indent 2, trailing newline.
+    """
+
+    url: str
+    recorded_at: str
+    reason: str
+    schema: str = ABSENT_SCHEMA_TAG
+
+    def to_json(self) -> str:
+        obj = {
+            "schema": self.schema,
+            "url": self.url,
+            "recorded_at": self.recorded_at,
+            "reason": self.reason,
+        }
+        return json.dumps(obj, indent=2, sort_keys=True) + "\n"
+
+    @classmethod
+    def from_json(cls, text: str) -> AbsentMarker:
+        obj = json.loads(text)
+        return cls(
+            url=obj["url"],
+            recorded_at=obj["recorded_at"],
+            reason=obj.get("reason", ""),
+            schema=obj.get("schema", ABSENT_SCHEMA_TAG),
+        )
 
 
 def utc_now_rfc3339() -> str:

@@ -6,6 +6,8 @@
 # (materialize/refresh/refresh_times/prefetch). Reuses the corpus comparison
 # helpers from test_readers.jl (included first by runtests.jl).
 
+using Dates: DateTime, datetime2unix
+
 # A reader that wraps the real netcdf one and RECORDS what the Provider pushed
 # down. It is how the record-pushdown testset below asserts the other half of the
 # contract: not just that the bracket is unchanged, but that the Provider asked
@@ -183,6 +185,31 @@ end
             past = materialize(p, 5.0)
             @test past["t2m"].data[1, 1, 1] ≈ 282.6
             @test past["time"].data[1] == past["time"].data[2]
+        end
+
+        @testset "an unreadable successor file is a read failure, never held" begin
+            # A `temporal` provider over 2-hour files; the second file (hours 2-3)
+            # is declared (no `stop`) but absent from the offline cache. The
+            # bracket at hour 1 needs it: that is a read failure (esm-spec
+            # §8.2.1), not an end of data, so it must not hold [h1, h1].
+            missing_url = "https://data.earthsci.dev/era5/2018/11/absent.nc"
+            temporal = SourceTemporal(
+                DateTime(2018, 11, 8), "PT1H", "PT2H"; records_per_sample = 2
+            )
+            h2 = datetime2unix(DateTime(2018, 11, 8, 2))
+            pm = Provider(
+                cache, s -> s < h2 ? era5 : missing_url;
+                format = "netcdf", temporal = temporal, window = (epoch_h0, h2 + 7200.0)
+            )
+            @test size(sample_at(pm, epoch_h0)["t2m"].data) == (2, 3, 3)
+            err = try
+                sample_at(pm, epoch_h1)
+                nothing
+            catch e
+                e
+            end
+            @test err isa CacheMiss
+            @test err.url == missing_url
         end
 
         @testset "records_per_sample guards" begin

@@ -39,6 +39,11 @@ def range_keyed_url(resolved_url: str, byte_range: tuple[int, int] | None = None
     return f"{resolved_url}#bytes={start}-{end}"
 
 
+def validator_url_key(url: str) -> str:
+    """Fingerprint the serving URL, distinct from legacy candidate-only keys."""
+    return cache_key(f"earthsciio-validator-url-v1:{url}")
+
+
 def sha256_bytes(data: bytes) -> str:
     """sha256 of a byte string, lowercase hex (manifest ``sha256_content``)."""
     return hashlib.sha256(data).hexdigest()

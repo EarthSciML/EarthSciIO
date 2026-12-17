@@ -20,6 +20,7 @@ pytest.importorskip("zarr")  # the reader is now built on zarr-python 3.x
 
 from earthsciio import (  # noqa: E402
     Cache,
+    CacheMiss,
     CSVReader,
     DataSource,
     FF10Reader,
@@ -173,20 +174,194 @@ def test_fill_value_zero_is_not_nan(tmp_path):
     np.testing.assert_array_equal(f.data, [0.0, 1.0, 0.0, 2.0])
 
 
-def test_absent_chunk_object_fills_with_fill_value(tmp_path):
-    """A missing chunk object fills its region with fill_value (0.0 here)."""
+def _gap_store(tmp_path):
+    """A 2-chunk v2 array whose second chunk object is not in the offline cache."""
     import json
 
     objs = {
         f"{BASE}/g/.zarray": _zarray((4,), (2,), "<f8"),  # 2 chunks
         f"{BASE}/g/.zattrs": json.dumps({"_ARRAY_DIMENSIONS": ["c"]}).encode(),
         f"{BASE}/g/0": _encode_chunk(np.array([5.0, 6.0], dtype="<f8")),
-        # chunk "1" (cells 2,3) intentionally omitted → filled with 0.0
+        # chunk "1" (cells 2,3) intentionally not cached
     }
     _populate(tmp_path, objs)
-    cache = Cache(root=tmp_path, offline=True, verify=True)
-    f = ZarrReader().read_store(cache, BASE, ["g"]).variables["g"]
+    return Cache(root=tmp_path, offline=True, verify=True)
+
+
+def test_offline_chunk_miss_is_a_read_failure_not_fill_value(tmp_path):
+    """Offline, a chunk the cache lacks says only that it was never cached, not
+    that the store left it unwritten. Filling it with fill_value would hand the
+    consumer values it cannot tell from data (esm-spec §8.2.1), so it raises."""
+    cache = _gap_store(tmp_path)
+    with pytest.raises(CacheMiss) as err:
+        ZarrReader().read_store(cache, BASE, ["g"])
+    assert err.value.resolved_url == f"{BASE}/g/1"
+    # A selection that needs only the cached chunk still reads.
+    f = ZarrReader().read_store(cache, BASE, ["g"], select={"axes": [{"slice": [0, 2]}]})
+    np.testing.assert_array_equal(f.variables["g"].data, [5.0, 6.0])
+
+
+def test_absent_chunk_object_fills_with_fill_value(tmp_path):
+    """A chunk the live store reports as absent ("no such file") is how Zarr
+    encodes a chunk that was never written: it fills its region with fill_value
+    (0.0 here)."""
+    import json
+
+    store = tmp_path / "store" / "sparse.zarr" / "g"
+    store.mkdir(parents=True)
+    (store / ".zarray").write_bytes(_zarray((4,), (2,), "<f8"))
+    (store / ".zattrs").write_text(json.dumps({"_ARRAY_DIMENSIONS": ["c"]}))
+    (store / "0").write_bytes(_encode_chunk(np.array([5.0, 6.0], dtype="<f8")))
+    # chunk "1" (cells 2,3) never written
+    cache = Cache(root=tmp_path / "cache")
+    base = f"file://{tmp_path / 'store' / 'sparse.zarr'}"
+    f = ZarrReader().read_store(cache, base, ["g"]).variables["g"]
     np.testing.assert_array_equal(f.data, [5.0, 6.0, 0.0, 0.0])
+
+
+def _sparse_file_store(tmp_path):
+    """A 2-chunk v2 array on local disk whose chunk "1" was never written."""
+    import json
+
+    store = tmp_path / "store" / "sparse.zarr" / "g"
+    store.mkdir(parents=True)
+    (store / ".zarray").write_bytes(_zarray((4,), (2,), "<f8"))
+    (store / ".zattrs").write_text(json.dumps({"_ARRAY_DIMENSIONS": ["c"]}))
+    (store / "0").write_bytes(_encode_chunk(np.array([5.0, 6.0], dtype="<f8")))
+    return store, f"file://{tmp_path / 'store' / 'sparse.zarr'}"
+
+
+def _read_g(cache, base):
+    return list(ZarrReader().read_store(cache, base, ["g"]).variables["g"].data)
+
+
+def test_a_sparse_store_warmed_online_reads_offline(tmp_path):
+    """The absent chunk is recorded while online (spec/cache-format.md §3.1),
+    so offline it still reads as fill_value instead of as a cache miss."""
+    from earthsciio import cache_key
+
+    store, base = _sparse_file_store(tmp_path)
+    root = tmp_path / "cache"
+    assert _read_g(Cache(root=root), base) == [5.0, 6.0, 0.0, 0.0]
+    marker = root / "v1" / "absent" / f"{cache_key(base + '/g/1')}.json"
+    assert marker.is_file()
+    import json
+
+    doc = json.loads(marker.read_text())
+    assert doc["schema"] == "earthsciio/absent/v1" and doc["url"] == base + "/g/1"
+    assert doc["reason"] == "no such file"
+
+    import shutil
+
+    shutil.rmtree(store)  # offline never consults the source
+    assert _read_g(Cache(root=root, offline=True), base) == [5.0, 6.0, 0.0, 0.0]
+
+
+def test_a_stale_marker_is_handled_like_a_stale_data_entry(tmp_path):
+    """Offline, a marker is served as recorded, as a stale blob is; online it is
+    never trusted, so a chunk written since is read and replaces it. And the
+    other way round: a cached chunk the store has since lost becomes a marker,
+    its blob dropped."""
+    from earthsciio import cache_key
+
+    store, base = _sparse_file_store(tmp_path)
+    root = tmp_path / "cache"
+    online, offline = Cache(root=root), Cache(root=root, offline=True)
+    _read_g(online, base)  # records chunk "1" absent
+    (store / "1").write_bytes(_encode_chunk(np.array([7.0, 8.0], dtype="<f8")))
+    assert _read_g(offline, base) == [5.0, 6.0, 0.0, 0.0]  # as recorded
+    assert _read_g(online, base) == [5.0, 6.0, 7.0, 8.0]  # asks the store again
+    marker = root / "v1" / "absent" / f"{cache_key(base + '/g/1')}.json"
+    assert not marker.exists(), "a download replaces the marker"
+    assert _read_g(offline, base) == [5.0, 6.0, 7.0, 8.0]
+
+    (store / "1").unlink()  # the store loses the chunk again
+    assert _read_g(online, base) == [5.0, 6.0, 0.0, 0.0]
+    assert marker.is_file()
+    assert _read_g(offline, base) == [5.0, 6.0, 0.0, 0.0], "the old blob was dropped"
+
+
+def test_a_transient_failure_records_no_marker(tmp_path, monkeypatch):
+    """Only a definitive absence is recorded: a chunk that could not be read
+    leaves nothing behind, so offline it is still a miss."""
+    from earthsciio.backends.file import FileTransport
+    from earthsciio.errors import TransportError
+
+    store, base = _sparse_file_store(tmp_path)
+    (store / "1").write_bytes(_encode_chunk(np.array([7.0, 8.0], dtype="<f8")))
+    real = FileTransport.fetch
+
+    def flaky(self, url, dest, conditional=None, auth=None):
+        if url.endswith("/g/1"):
+            raise TransportError("connection reset")
+        return real(self, url, dest, conditional, auth)
+
+    monkeypatch.setattr(FileTransport, "fetch", flaky)
+    root = tmp_path / "cache"
+    from earthsciio import FetchError
+
+    with pytest.raises(FetchError):
+        _read_g(Cache(root=root), base)
+    from earthsciio import cache_key
+
+    assert not (root / "v1" / "absent" / f"{cache_key(base + '/g/1')}.json").exists()
+    with pytest.raises(CacheMiss):
+        _read_g(Cache(root=root, offline=True), base)
+
+
+def test_directory_at_chunk_key_is_a_read_failure(tmp_path):
+    from earthsciio import FetchError
+
+    store, base = _sparse_file_store(tmp_path)
+    (store / "1").mkdir()
+    root = tmp_path / "cache"
+    with pytest.raises(FetchError) as err:
+        _read_g(Cache(root=root), base)
+    assert not err.value.not_found
+    with pytest.raises(CacheMiss):
+        _read_g(Cache(root=root, offline=True), base)
+
+
+def test_failed_absence_publication_leaves_a_cache_miss(tmp_path):
+    store, base = _sparse_file_store(tmp_path)
+    root = tmp_path / "cache"
+    chunk = store / "1"
+    chunk.write_bytes(_encode_chunk(np.array([7.0, 8.0], dtype="<f8")))
+    online = Cache(root=root)
+    assert _read_g(online, base) == [5.0, 6.0, 7.0, 8.0]
+    chunk.unlink()
+
+    marker = root / "v1" / "absent" / f"{cache_key(base + '/g/1')}.json"
+    marker.mkdir(parents=True)
+    with pytest.raises(OSError):
+        _read_g(online, base)
+    with pytest.raises(CacheMiss):
+        _read_g(Cache(root=root, offline=True), base)
+
+
+@pytest.mark.skipif(__import__("os").geteuid() == 0, reason="root reads a 0o000 file")
+def test_unreadable_chunk_is_a_read_failure(tmp_path):
+    """A chunk the store holds but this host cannot read has an unknown
+    existence: it raises rather than reading as fill_value."""
+    import json
+
+    from earthsciio import FetchError
+
+    store = tmp_path / "store" / "locked.zarr" / "g"
+    store.mkdir(parents=True)
+    (store / ".zarray").write_bytes(_zarray((4,), (2,), "<f8"))
+    (store / ".zattrs").write_text(json.dumps({"_ARRAY_DIMENSIONS": ["c"]}))
+    (store / "0").write_bytes(_encode_chunk(np.array([5.0, 6.0], dtype="<f8")))
+    (store / "1").write_bytes(_encode_chunk(np.array([7.0, 8.0], dtype="<f8")))
+    (store / "1").chmod(0o000)
+    try:
+        cache = Cache(root=tmp_path / "cache")
+        base = f"file://{tmp_path / 'store' / 'locked.zarr'}"
+        with pytest.raises(FetchError) as err:
+            ZarrReader().read_store(cache, base, ["g"])
+        assert not err.value.not_found
+    finally:
+        (store / "1").chmod(0o644)
 
 
 def test_synthesized_dims_without_zattrs(tmp_path):

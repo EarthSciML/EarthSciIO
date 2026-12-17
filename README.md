@@ -59,6 +59,12 @@ entry.status  # "downloaded" | "hit" | "not_modified"
 hit = Cache(offline=True).fetch(...)  # raises CacheMiss on a miss
 ```
 
+**Reading where the sources are not mounted** (e.g. compute nodes without the
+filesystem the cache was warmed from): use offline mode. Online, a warm copy of a
+`file://` source is served only when the source is present and unchanged; a
+missing or unreadable source is a read failure, never a stale hit
+([cache-format §4.1](spec/cache-format.md)).
+
 `fetch` is content-addressed by `sha256(resolved_url)`, validates via
 checksum / conditional-GET / TTL, writes atomically under a per-blob `flock`
 (safe for many processes on one `/scratch.local` cache), and records a sidecar

@@ -24,6 +24,11 @@
       "type": ["string", "null"],
       "description": "HTTP Last-Modified from the response, if any. Used for conditional GET (If-Modified-Since)."
     },
+    "validator_url_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "SHA-256 of the UTF-8 string earthsciio-validator-url-v1: followed by the effective URL that supplied the validators. Omitted when unknown or when no validators were supplied."
+    },
     "sha256_content": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$",

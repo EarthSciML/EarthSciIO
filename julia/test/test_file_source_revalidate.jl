@@ -147,7 +147,7 @@ end
     c = Cache(LocalStore(root); offline = false)
     @test read(fetch_blob(c, url).path) == b"present"
     rm(src)
-    @test_throws ErrorException fetch_blob(c, url)
+    @test_throws SourceNotFound fetch_blob(c, url)   # a definitive absence
 end
 
 @testset "rung 0: a deleted source DIRECTORY behind a warm entry is an error" begin
@@ -162,7 +162,7 @@ end
     c = Cache(LocalStore(root); offline = false)
     @test read(fetch_blob(c, url).path) == b"rates"
     rm(corpus; recursive = true)
-    @test_throws ErrorException fetch_blob(c, url)
+    @test_throws SourceNotFound fetch_blob(c, url)
 end
 
 # --- 5. remote entries are untouched -----------------------------------------
@@ -331,12 +331,11 @@ function _can_be_locked_out()
     return blocked
 end
 
-@testset "rung 0 abstains on a source it cannot read" begin
-    # Warming a cache where /corpus is mounted and reading it where it is not is
-    # an ordinary HPC shape, and it used to work: the entry was served warm. The
-    # first cut of this rung turned every `stat` failure into a re-ingest, which
-    # turned that shape into a hard error. Only a genuine "no such file" is
-    # evidence of a deletion; "permission denied" is evidence of nothing at all.
+@testset "rung 0: a source it cannot read is a read failure, not a warm hit" begin
+    # UNKNOWN is not a confirmation: a source that is unreadable when it is read
+    # is a read failure (esm-spec §8.2.1), and serving the warm copy would hand
+    # the consumer bytes the source no longer vouches for. A host that must read
+    # without its sources runs offline (spec/cache-format.md §4.1).
     if !_can_be_locked_out()
         @test_skip "needs a POSIX unprivileged user to make a directory unreadable"
     else
@@ -355,15 +354,40 @@ end
 
             chmod(corpus, 0o000)     # the closest a test gets to "not mounted"
             try
-                e = fetch_blob(c, url)
-                @test e.status == :hit
-                @test read(e.path) == b"warm-corpus"
-                @test counter.n == 1     # nothing re-ingested: nothing was learned
+                # EACCES: a read failure, and not a definitive absence
+                @test_throws Base.IOError fetch_blob(c, url)
+                @test counter.n == 2     # re-ingested, and the transport failed
+                # Offline, the cache is the source of record by declaration.
+                off = Cache(LocalStore(root); offline = true)
+                @test read(fetch_blob(off, url).path) == b"warm-corpus"
             finally
                 chmod(corpus, 0o755)
             end
         end
     end
+end
+
+@testset "rung 0: a missing canonical with mirrors reads the mirror, never stale" begin
+    # The manifest records the canonical URL whichever candidate served the
+    # bytes, so a `file://` canonical that is not there cannot confirm a warm
+    # entry: every read goes to the mirrors, and with the canonical deleted and
+    # every mirror failing the read fails.
+    mem = MemTransport(Vector{UInt8}("remote-bytes"), 0)
+    register!(EarthSciIO.TRANSPORT_REGISTRY, "mem", mem)
+    c = Cache(LocalStore(mktempdir()); offline = false)
+    canonical = string("file://", tempname(), "-never-mounted.nc")
+    for _ in 1:3
+        @test read(fetch_blob(c, canonical; mirrors = ["mem://mirror/x.nc"]).path) == mem.body
+    end
+    @test mem.n == 3
+
+    src = string(tempname(), ".csv")
+    write(src, b"year,value\n2016,1.0\n")
+    url = string("file://", src)
+    mirror = string("file://", tempname(), "-mirror-never-there.csv")
+    @test read(fetch_blob(c, url; mirrors = [mirror]).path) == b"year,value\n2016,1.0\n"
+    rm(src)
+    @test_throws Exception fetch_blob(c, url; mirrors = [mirror])
 end
 
 @testset "only a genuine absence reads as missing" begin
@@ -415,6 +439,27 @@ function _set_mtime(path, seconds)
         Base.Filesystem.futime(fh, Float64(seconds), Float64(seconds))
     finally
         close(fh)
+    end
+end
+
+@testset "an unreadable source with a memoized digest is a read failure" begin
+    if !_can_be_locked_out()
+        @test_skip "needs a POSIX unprivileged user to make a file unreadable"
+    else
+        dir = mktempdir()
+        src = joinpath(dir, "source.nc")
+        write(src, b"warm-corpus")
+        _set_mtime(src, _whole_second_now() - 60)
+        url = "file://$src"
+        c = Cache(LocalStore(joinpath(dir, "cache")); offline = false)
+        @test fetch_blob(c, url).status == :downloaded
+        @test fetch_blob(c, url).status == :hit  # memoize the digest
+        chmod(src, 0o000)
+        try
+            @test_throws Base.IOError fetch_blob(c, url)
+        finally
+            chmod(src, 0o644)
+        end
     end
 end
 
