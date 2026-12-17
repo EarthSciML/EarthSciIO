@@ -113,8 +113,10 @@ is handled at the call site (the cache tries mirror URLs in order)."""
 struct HttpTransport <: Transport end
 schemes(::HttpTransport) = ["http", "https"]
 
-_http_origin(uri) = (lowercase(uri.scheme), lowercase(uri.host),
-    isempty(uri.port) ? (lowercase(uri.scheme) == "https" ? "443" : "80") : uri.port)
+_http_origin(uri) = (
+    lowercase(uri.scheme), lowercase(uri.host),
+    isempty(uri.port) ? (lowercase(uri.scheme) == "https" ? "443" : "80") : uri.port,
+)
 
 # libcurl's effective URL includes the slash for a bare HTTP origin.
 _http_target(uri) = string(isempty(uri.path) ? URI(uri; path = "/") : uri)
