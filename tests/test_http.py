@@ -17,6 +17,7 @@ import threading
 import pytest
 
 from earthsciio import Cache, Temporal
+from earthsciio.errors import IntegrityError
 
 PAYLOAD = b"t2m,sp\n282.5,100000.0\n282.6,100050.0\n"
 ETAG = '"era5-v1"'
@@ -88,6 +89,18 @@ def test_conditional_get_304_reuses_blob(server, cache_root):
     assert second.path.read_bytes() == PAYLOAD
     assert server.not_modified == 1
     assert server.hits == 2  # one 200 + one 304
+
+
+def test_mirror_304_verifies_cached_bytes(server, cache_root, tmp_path):
+    canonical = (tmp_path / "missing.nc").as_uri()
+    mirrors = [_url(server)]
+    cache = Cache(root=cache_root, verify=True)
+    first = cache.fetch(canonical, mirrors=mirrors)
+    first.path.write_bytes(b"x" * len(PAYLOAD))
+
+    with pytest.raises(IntegrityError, match="sha256 mismatch"):
+        cache.fetch(canonical, mirrors=mirrors)
+    assert server.not_modified == 1
 
 
 def test_an_immutable_source_never_revalidates(server, cache_root):

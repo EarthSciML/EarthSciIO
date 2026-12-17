@@ -417,6 +417,9 @@ impl Cache {
                     key: key.to_string(),
                     detail: "304 Not Modified with no prior manifest".to_string(),
                 })?;
+                if self.verify_on_read {
+                    self.verify_integrity(key, &path, &manifest)?;
+                }
                 manifest.fetched_at = now_rfc3339();
                 if result.etag.is_some() {
                     manifest.etag = result.etag.clone();

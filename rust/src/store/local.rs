@@ -90,18 +90,19 @@ impl LocalStore {
         let dir = self.fanout_dir(key);
         for entry in fs::read_dir(&dir).ok()?.flatten() {
             let name = entry.file_name();
-            let name = name.to_string_lossy();
-            // Match `<key>` (no ext) or `<key>.<ext>`.
-            if name == *key
-                || name
-                    .strip_prefix(key)
-                    .is_some_and(|rest| rest.starts_with('.'))
-            {
+            if matches_blob_key(&name.to_string_lossy(), key) {
                 return Some(entry.path());
             }
         }
         None
     }
+}
+
+fn matches_blob_key(name: &str, key: &str) -> bool {
+    name == key
+        || name
+            .strip_prefix(key)
+            .is_some_and(|rest| rest.starts_with('.'))
 }
 
 fn create_dir_all(path: &Path) -> Result<()> {
@@ -197,19 +198,25 @@ impl Store for LocalStore {
         let dir = self.fanout_dir(key);
         create_dir_all(&dir)?;
         let dst = self.blob_path(key, ext);
-        // Older writes using a mirror's extension may occupy a different slot.
-        if !dst.is_file() && self.meta_path(key).is_file() {
-            while let Some(old) = self.find_blob(key) {
-                remove_if_present(&old)?;
-            }
-        }
-        // Atomic rename from staging (same filesystem) into the blob slot. If a
-        // racing process committed first, rename replaces atomically — the
-        // content is identical (same key), so this is safe.
+        let refresh = dst.is_file() || self.meta_path(key).is_file();
+        // Publish before dropping any legacy slot so a failed rename leaves
+        // the previous blob readable.
         staged
             .into_temp()
             .persist(&dst)
             .map_err(|e| Error::io(Some(dst.clone()), e.error))?;
+        // Older writes using a mirror's extension may occupy another slot.
+        if refresh {
+            let entries = fs::read_dir(&dir).map_err(|e| Error::io(Some(dir.clone()), e))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| Error::io(Some(dir.clone()), e))?;
+                if matches_blob_key(&entry.file_name().to_string_lossy(), key)
+                    && entry.path() != dst
+                {
+                    remove_if_present(&entry.path())?;
+                }
+            }
+        }
         Ok(dst)
     }
 
@@ -342,6 +349,26 @@ mod tests {
         // A hint never turns a miss into a hit.
         assert!(store.get_blob_hinted("deadbeef", "nc").is_none());
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn failed_publish_keeps_the_legacy_blob() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(tmp.path());
+        let url = "file:///data.nc";
+        let key = crate::key::cache_key(url);
+        let staged = store.new_staging().unwrap();
+        fs::write(staged.path(), b"legacy").unwrap();
+        let old = store.commit_blob(&key, staged, "bin").unwrap();
+        store
+            .put_meta(&key, &manifest(url, &crate::key::sha256_hex(b"legacy"), 6))
+            .unwrap();
+
+        let staged = store.new_staging().unwrap();
+        fs::remove_file(staged.path()).unwrap();
+        assert!(store.commit_blob(&key, staged, "nc").is_err());
+        assert_eq!(store.get_blob_hinted(&key, "nc"), Some(old.clone()));
+        assert_eq!(fs::read(old).unwrap(), b"legacy");
     }
 
     #[test]

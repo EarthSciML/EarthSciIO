@@ -561,6 +561,7 @@ function _locked_fetch(
                 bp2 = get_blob(c.store, key)
                 bp2 === nothing &&
                     error("transport reported 304 but no cached blob present for $url")
+                c.verify && _verify_integrity(c, url, key, bp2)
                 newmeta = _update_manifest(meta; fetched_at = rfc3339_utc())
                 put_meta!(c.store, key, newmeta)
                 return CacheEntry(key, bp2, newmeta, :not_modified)

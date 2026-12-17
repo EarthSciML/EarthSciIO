@@ -391,6 +391,8 @@ class Cache:
                 # would be permanently unfetchable. Signal the caller to retry
                 # UNCONDITIONALLY rather than failing forever.
                 raise _StaleValidators(resolved_url)
+            if self.verify:
+                self._verify_blob(blob, prior, key)
             # Refresh fetched_at (and any echoed validators); blob/hash unchanged.
             updated = replace(
                 prior,

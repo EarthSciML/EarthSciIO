@@ -119,6 +119,47 @@ end
     end
 end
 
+@testset "mirror revalidation uses the refreshed blob after a legacy suffix" begin
+    server, port, _ = _start_test_server(collect(b"current"), "v1")
+    try
+        mktempdir() do dir
+            cache = Cache(LocalStore(joinpath(dir, "cache")); offline = false)
+            source = joinpath(dir, "data.nc")
+            canonical = "file://$source"
+            write(source, b"legacy")
+            old = fetch_blob(cache, canonical)
+            legacy = joinpath(dirname(old.path), old.key * ".bin")
+            mv(old.path, legacy)
+            rm(source)
+
+            mirrors = ["http://127.0.0.1:$port/data.bin"]
+            @test fetch_blob(cache, canonical; mirrors).status == :downloaded
+            reused = fetch_blob(cache, canonical; mirrors)
+            @test reused.status == :not_modified
+            @test read(reused.path) == b"current"
+            @test !ispath(legacy)
+        end
+    finally
+        close(server)
+    end
+end
+
+@testset "mirror 304 verifies cached bytes" begin
+    server, port, _ = _start_test_server(collect(b"current"), "v1")
+    try
+        mktempdir() do dir
+            cache = Cache(LocalStore(joinpath(dir, "cache")); offline = false, verify = true)
+            canonical = "file://$(joinpath(dir, "missing.nc"))"
+            mirrors = ["http://127.0.0.1:$port/data.nc"]
+            first = fetch_blob(cache, canonical; mirrors)
+            write(first.path, b"corrupt")
+            @test_throws IntegrityError fetch_blob(cache, canonical; mirrors)
+        end
+    finally
+        close(server)
+    end
+end
+
 # Opt-in live smoke test (spec/offline-mode.md §4): never in CI. Set
 # EARTHSCI_LIVE=1 to actually hit the network and seed a fixture.
 if lowercase(get(ENV, "EARTHSCI_LIVE", "")) in ("1", "true", "yes")

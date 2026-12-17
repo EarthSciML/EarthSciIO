@@ -334,6 +334,55 @@ fn failover_fetches_a_mirror_without_another_mirrors_validator() {
     assert_eq!(b.not_modified.load(Ordering::SeqCst), 1);
 }
 
+#[test]
+fn mirror_refresh_removes_legacy_suffix_alongside_canonical_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("data.nc");
+    std::fs::write(&source, b"legacy").unwrap();
+    let canonical = format!("file://{}", source.display());
+    let cache = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(false)
+        .build()
+        .unwrap();
+    let old = cache.fetch(&FetchRequest::new(&canonical)).unwrap();
+    let legacy = old.path.with_extension("bin");
+    std::fs::copy(&old.path, &legacy).unwrap();
+    std::fs::remove_file(source).unwrap();
+
+    let server = spawn_mock_server(b"current".to_vec(), "\"v1\"");
+    let mirror = format!("http://127.0.0.1:{}/data.bin", server.port);
+    let mirrors = [mirror.as_str()];
+    let req = FetchRequest::new(&canonical).mirrors(&mirrors);
+    cache.fetch(&req).unwrap();
+    let reused = cache.fetch(&req).unwrap();
+    assert_eq!(server.not_modified.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::read(reused.path).unwrap(), b"current");
+    assert!(!legacy.exists());
+}
+
+#[test]
+fn mirror_304_verifies_cached_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let canonical = format!("file://{}/missing.nc", tmp.path().display());
+    let server = spawn_mock_server(b"current".to_vec(), "\"v1\"");
+    let mirror = format!("http://127.0.0.1:{}/data.nc", server.port);
+    let mirrors = [mirror.as_str()];
+    let req = FetchRequest::new(&canonical).mirrors(&mirrors);
+    let cache = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(false)
+        .verify_on_read(true)
+        .build()
+        .unwrap();
+    let first = cache.fetch(&req).unwrap();
+    std::fs::write(first.path, b"corrupt").unwrap();
+
+    let err = cache.fetch(&req).unwrap_err();
+    assert!(matches!(err, earthsciio::Error::Integrity { .. }));
+    assert_eq!(server.not_modified.load(Ordering::SeqCst), 1);
+}
+
 fn serve_once(reply: &'static [u8], before_reply: impl FnOnce() + Send + 'static) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

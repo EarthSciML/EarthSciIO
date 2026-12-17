@@ -68,6 +68,13 @@ function put_blob!(
     end
     target = joinpath(dir, fname)
     Base.Filesystem.rename(staged, target)
+    # A legacy mirror may have used a different extension for the same key.
+    prefix = string(key, ".")
+    for f in readdir(dir; sort = false)
+        if f != fname && (f == key || startswith(f, prefix))
+            rm(joinpath(dir, f); force = true)
+        end
+    end
     return target
 end
 
