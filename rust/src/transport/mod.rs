@@ -74,6 +74,16 @@ pub struct FetchResult {
     pub bytes_written: u64,
 }
 
+/// Fetch outcome with its optional streaming digest and validator provenance.
+pub struct ScopedFetch {
+    /// Transport result.
+    pub result: FetchResult,
+    /// SHA-256 of the bytes written, if computed in transit.
+    pub sha_in_transit: Option<String>,
+    /// Fingerprint of the URL supplying the response validators, when known.
+    pub validator_url_sha256: Option<String>,
+}
+
 /// Fetches a resolved URL's bytes into the cache. Keyed by URL scheme; never
 /// constructed in offline mode.
 pub trait Transport: Send + Sync {
@@ -103,6 +113,43 @@ pub trait Transport: Send + Sync {
     ) -> Result<(FetchResult, Option<String>)> {
         self.fetch(resolved_url, dest, conditional, auth)
             .map(|result| (result, None))
+    }
+
+    /// Fetch with validators bound to a URL fingerprint. Transports that follow
+    /// redirects must override this method to apply the scope to each request.
+    fn fetch_scoped(
+        &self,
+        url: &str,
+        dest: &Path,
+        validators: Option<(&str, &Conditional)>,
+        auth: Option<&dyn AuthResolver>,
+    ) -> Result<ScopedFetch> {
+        let fingerprint = crate::key::validator_url_key(url);
+        let (result, sha_in_transit) = self.fetch_hashed(
+            url,
+            dest,
+            conditional_for_url(validators, &fingerprint),
+            auth,
+        )?;
+        Ok(ScopedFetch {
+            result,
+            sha_in_transit,
+            validator_url_sha256: Some(fingerprint),
+        })
+    }
+}
+
+pub(super) fn conditional_for_url<'a>(
+    validators: Option<(&str, &'a Conditional)>,
+    fingerprint: &str,
+) -> &'a Conditional {
+    static EMPTY: Conditional = Conditional {
+        etag: None,
+        last_modified: None,
+    };
+    match validators {
+        Some((scope, conditional)) if scope == fingerprint => conditional,
+        _ => &EMPTY,
     }
 }
 

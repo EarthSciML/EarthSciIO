@@ -27,7 +27,7 @@
     "validator_url_sha256": {
       "type": "string",
       "pattern": "^[0-9a-f]{64}$",
-      "description": "SHA-256 of the exact UTF-8 candidate URL that supplied the validators. Omitted when unknown or when no validators were supplied."
+      "description": "SHA-256 of the UTF-8 string earthsciio-validator-url-v1: followed by the effective URL that supplied the validators. Omitted when unknown or when no validators were supplied."
     },
     "sha256_content": {
       "type": "string",

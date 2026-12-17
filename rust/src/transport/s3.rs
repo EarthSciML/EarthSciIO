@@ -45,7 +45,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use super::{Conditional, FetchResult, HttpTransport, Transport};
+use super::{conditional_for_url, Conditional, FetchResult, HttpTransport, ScopedFetch, Transport};
 use crate::auth::AuthResolver;
 use crate::error::{Error, Result};
 
@@ -436,6 +436,30 @@ impl Transport for S3Transport {
         let region = resolve_region_for_bucket(bucket, self.region.as_deref());
         let https = s3_https_url(url, &region)?;
         self.http.fetch_hashed(&https, dest, conditional, auth)
+    }
+
+    fn fetch_scoped(
+        &self,
+        url: &str,
+        dest: &Path,
+        validators: Option<(&str, &Conditional)>,
+        auth: Option<&dyn AuthResolver>,
+    ) -> Result<ScopedFetch> {
+        let bucket = bucket_of(url)?;
+        check_bucket_options()?;
+        if self.signs(bucket) {
+            let fingerprint = crate::key::validator_url_key(url);
+            let result =
+                self.fetch_signed(url, dest, conditional_for_url(validators, &fingerprint))?;
+            return Ok(ScopedFetch {
+                result,
+                sha_in_transit: None,
+                validator_url_sha256: Some(fingerprint),
+            });
+        }
+        let region = resolve_region_for_bucket(bucket, self.region.as_deref());
+        let https = s3_https_url(url, &region)?;
+        self.http.fetch_scoped(&https, dest, validators, auth)
     }
 }
 

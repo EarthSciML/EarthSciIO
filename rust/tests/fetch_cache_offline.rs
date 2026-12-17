@@ -9,7 +9,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -122,8 +122,10 @@ fn failed_legacy_cleanup_keeps_the_prior_blob_and_manifest() {
         .unwrap();
     let old = online.fetch(&req).unwrap();
 
-    // A directory in the legacy slot makes remove_file fail even as root.
-    let legacy = old.path.with_extension("bin");
+    // Roll back both the canonical replacement and an earlier legacy removal.
+    let held = old.path.with_extension("bin");
+    std::fs::copy(&old.path, &held).unwrap();
+    let legacy = old.path.with_extension("zz");
     std::fs::create_dir(&legacy).unwrap();
     std::fs::write(&source, b"new").unwrap();
     let err = online.fetch(&req).unwrap_err();
@@ -139,6 +141,7 @@ fn failed_legacy_cleanup_keeps_the_prior_blob_and_manifest() {
     assert_eq!(retained.path, old.path);
     assert_eq!(retained.manifest, old.manifest);
     assert_eq!(std::fs::read(retained.path).unwrap(), b"old");
+    assert_eq!(std::fs::read(held).unwrap(), b"old");
 }
 
 #[test]
@@ -217,6 +220,7 @@ struct MockServer {
     not_modified: Arc<AtomicUsize>,
     /// The header block of every request received (for assertions).
     requests: Arc<Mutex<Vec<String>>>,
+    redirect_to_b: Arc<AtomicBool>,
 }
 
 fn spawn_mock_server(body: Vec<u8>, etag: &'static str) -> MockServer {
@@ -225,12 +229,22 @@ fn spawn_mock_server(body: Vec<u8>, etag: &'static str) -> MockServer {
     let gets = Arc::new(AtomicUsize::new(0));
     let not_modified = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(Mutex::new(Vec::new()));
+    let redirect_to_b = Arc::new(AtomicBool::new(false));
     let (g, nm, rq) = (gets.clone(), not_modified.clone(), requests.clone());
+    let target = redirect_to_b.clone();
 
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
-            handle_conn(stream, &body, etag, &g, &nm, &rq);
+            handle_conn(
+                stream,
+                &body,
+                etag,
+                &g,
+                &nm,
+                &rq,
+                target.load(Ordering::SeqCst),
+            );
         }
     });
 
@@ -239,6 +253,7 @@ fn spawn_mock_server(body: Vec<u8>, etag: &'static str) -> MockServer {
         gets,
         not_modified,
         requests,
+        redirect_to_b,
     }
 }
 
@@ -249,6 +264,7 @@ fn handle_conn(
     gets: &AtomicUsize,
     not_modified: &AtomicUsize,
     requests: &Mutex<Vec<String>>,
+    redirect_to_b: bool,
 ) {
     // Read request headers (until the blank line).
     let mut buf = Vec::new();
@@ -267,6 +283,17 @@ fn handle_conn(
     }
     let req = String::from_utf8_lossy(&buf);
     requests.lock().unwrap().push(req.to_string());
+    if req.starts_with("GET /mirror ") {
+        let target = if redirect_to_b { "/b" } else { "/a" };
+        let response = format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = stream.write_all(response.as_bytes());
+        return;
+    }
+    let body = if req.starts_with("GET /b ") {
+        b"replacement"
+    } else {
+        body
+    };
     let if_none_match = req.lines().find_map(|line| {
         let (name, value) = line.split_once(':')?;
         name.trim()
@@ -457,12 +484,68 @@ fn failover_fetches_a_mirror_without_another_mirrors_validator() {
     assert_eq!(std::fs::read(&second.path).unwrap(), b"from B");
     assert_eq!(
         second.manifest.validator_url_sha256,
-        Some(cache_key(&mirror_b))
+        Some(cache_key(&format!(
+            "earthsciio-validator-url-v1:{mirror_b}"
+        )))
     );
     let third = cache.fetch(&request).unwrap();
     assert_eq!(std::fs::read(&third.path).unwrap(), b"from B");
     assert_eq!(b.gets.load(Ordering::SeqCst), 1);
     assert_eq!(b.not_modified.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn redirect_validators_follow_the_serving_url() {
+    use earthsciio::store::{LocalStore, Store};
+    use earthsciio::transport::HttpTransport;
+
+    let server = spawn_mock_server(b"original".to_vec(), "\"v1\"");
+    let root = tempfile::tempdir().unwrap();
+    let canonical = format!("file://{}/missing.nc", root.path().display());
+    let mirror = format!("http://127.0.0.1:{}/mirror", server.port);
+    let mirrors = [mirror.as_str()];
+    let req = FetchRequest::new(&canonical).mirrors(&mirrors);
+    let cache = Cache::builder()
+        .data_dir(root.path())
+        .offline(false)
+        .register_transport(Arc::new(
+            HttpTransport::with_client_builder(
+                reqwest::blocking::Client::builder().user_agent("scoped-redirect-test"),
+            )
+            .unwrap(),
+        ))
+        .build()
+        .unwrap();
+
+    let first = cache.fetch(&req).unwrap();
+    assert_eq!(std::fs::read(first.path).unwrap(), b"original");
+    cache.fetch(&req).unwrap();
+    assert_eq!(server.not_modified.load(Ordering::SeqCst), 1);
+
+    server.redirect_to_b.store(true, Ordering::SeqCst);
+    let retargeted = cache.fetch(&req).unwrap();
+    assert_eq!(std::fs::read(retargeted.path).unwrap(), b"replacement");
+    cache.fetch(&req).unwrap();
+    assert_eq!(server.not_modified.load(Ordering::SeqCst), 2);
+
+    let mut legacy = retargeted.manifest;
+    legacy.validator_url_sha256 = Some(cache_key(&mirror));
+    LocalStore::new(root.path())
+        .put_meta(&retargeted.key, &legacy)
+        .unwrap();
+    cache.fetch(&req).unwrap();
+    assert_eq!(server.gets.load(Ordering::SeqCst), 3);
+
+    let requests = server.requests.lock().unwrap();
+    assert!(requests
+        .iter()
+        .all(|request| request.contains("scoped-redirect-test")));
+    let conditional_paths: Vec<_> = requests
+        .iter()
+        .filter(|request| request.to_ascii_lowercase().contains("if-none-match:"))
+        .map(|request| request.split_whitespace().nth(1).unwrap())
+        .collect();
+    assert_eq!(conditional_paths, ["/a", "/b"]);
 }
 
 #[test]

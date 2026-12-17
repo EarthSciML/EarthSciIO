@@ -39,6 +39,7 @@ using Dates
 using UUIDs: uuid4
 using CRC32c: crc32c
 import Downloads
+using URIs: URI, resolvereference
 import JSON
 using FileWatching.Pidfile: mkpidlock
 import NCDatasets

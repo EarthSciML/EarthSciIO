@@ -199,6 +199,10 @@ class S3Transport:
     def schemes(self) -> list[str]:
         return list(self.SCHEMES)
 
+    @property
+    def scopes_validators(self) -> bool:
+        return getattr(self._delegate(), "scopes_validators", False)
+
     def fetch(
         self,
         resolved_url: str,

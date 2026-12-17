@@ -20,7 +20,7 @@ end
 # Minimal HTTP/1.1 server: 200 with body+ETag, or 304 when If-None-Match
 # matches. One request per connection (Connection: close). Serves until the
 # listen socket is closed.
-function _start_test_server(payload::Vector{UInt8}, etag::AbstractString)
+function _start_test_server(payload::Vector{UInt8}, etag::AbstractString; target = nothing, requests = nothing)
     server = listen(Sockets.localhost, 0)
     port = Int(getsockname(server)[2])
     task = @async begin
@@ -28,19 +28,30 @@ function _start_test_server(payload::Vector{UInt8}, etag::AbstractString)
             while true
                 conn = accept(server)
                 @async try
-                    _, headers = _read_http_request(conn)
-                    if occursin(etag, get(headers, "if-none-match", ""))
+                    line, headers = _read_http_request(conn)
+                    path = split(line)[2]
+                    validator = get(headers, "if-none-match", "")
+                    requests === nothing || push!(requests, (path, validator))
+                    if path == "/mirror" && target !== nothing
+                        write(
+                            conn, "HTTP/1.1 302 Found\r\nLocation: $(target[])\r\n",
+                            "Set-Cookie: mirror=1; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    elseif target !== nothing && get(headers, "cookie", "") != "mirror=1"
+                        write(conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    elseif occursin(etag, validator)
                         write(
                             conn, "HTTP/1.1 304 Not Modified\r\n",
                             "ETag: \"$etag\"\r\nConnection: close\r\n\r\n"
                         )
                     else
+                        body = path == "/b" && target !== nothing ? b"replacement" : payload
                         write(
                             conn, "HTTP/1.1 200 OK\r\n",
-                            "Content-Length: $(length(payload))\r\n",
+                            "Content-Length: $(length(body))\r\n",
                             "ETag: \"$etag\"\r\nConnection: close\r\n\r\n"
                         )
-                        write(conn, payload)
+                        write(conn, body)
                     end
                 catch
                 finally
@@ -94,6 +105,41 @@ end
         # offline re-read of the http-fetched blob
         co = Cache(LocalStore(root); offline = true, verify = true)
         @test read(fetch_blob(co, url).path) == payload
+
+        bare = "http://127.0.0.1:$port"
+        @test fetch_blob(c, bare).status == :downloaded
+        @test fetch_blob(c, bare; revalidate = true).status == :not_modified
+    finally
+        close(server)
+    end
+end
+
+@testset "redirect validators follow the serving URL" begin
+    target = Ref("/a")
+    requests = Tuple{String, String}[]
+    server, port, _ = _start_test_server(collect(b"original"), "v1"; target, requests)
+    try
+        mktempdir() do dir
+            c = Cache(LocalStore(dir); offline = false)
+            canonical = "file://$(joinpath(dir, "missing.nc"))"
+            mirror = "http://127.0.0.1:$port/mirror"
+            mirrors = [mirror]
+            first = fetch_blob(c, canonical; mirrors)
+            @test read(first.path) == b"original"
+            @test fetch_blob(c, canonical; mirrors).status == :not_modified
+
+            target[] = "/b"
+            retargeted = fetch_blob(c, canonical; mirrors)
+            @test read(retargeted.path) == b"replacement"
+            @test requests[(end - 1):end] == [("/mirror", ""), ("/b", "")]
+            @test fetch_blob(c, canonical; mirrors).status == :not_modified
+            @test requests[(end - 1):end] == [("/mirror", ""), ("/b", "\"v1\"")]
+
+            legacy = EarthSciIO._update_manifest(retargeted.manifest; validator_url_sha256 = cache_key(mirror))
+            EarthSciIO.put_meta!(c.store, retargeted.key, legacy)
+            @test fetch_blob(c, canonical; mirrors).status == :downloaded
+            @test requests[(end - 1):end] == [("/mirror", ""), ("/b", "")]
+        end
     finally
         close(server)
     end

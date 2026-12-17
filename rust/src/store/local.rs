@@ -84,6 +84,93 @@ impl LocalStore {
         self.version_dir().join("tmp")
     }
 
+    fn rollback_path(&self, key: &str) -> PathBuf {
+        self.fanout_dir(key).join(format!(".rollback-{key}"))
+    }
+
+    // Activate the journal only once it contains everything needed to undo
+    // publication. A rename out of the journal then records publication itself.
+    fn stage_refresh(&self, key: &str, dst: &Path, staged: StagingFile, work: &Path) -> Result<()> {
+        let pending = work.join("pending");
+        create_dir_all(&pending.join("legacy"))?;
+        let target = pending.join("target");
+        fs::write(&target, dst.file_name().unwrap().as_encoded_bytes())
+            .map_err(|e| Error::io(Some(target), e))?;
+        if let Some(meta) = read_optional(&self.meta_path(key))? {
+            let snapshot = pending.join("manifest");
+            fs::write(&snapshot, meta).map_err(|e| Error::io(Some(snapshot), e))?;
+        }
+        match fs::symlink_metadata(dst) {
+            Ok(meta) => {
+                let prior = pending.join("prior");
+                create_dir_all(&prior)?;
+                let backup = prior.join("blob");
+                // Hard links avoid copying large blobs. Shared filesystems can
+                // allow replacement of a readable file while denying hard links.
+                fs::hard_link(dst, &backup)
+                    .or_else(|err| {
+                        if meta.is_file() {
+                            fs::copy(dst, &backup).map(|_| ())
+                        } else {
+                            Err(err)
+                        }
+                    })
+                    .map_err(|e| Error::io(Some(dst.to_path_buf()), e))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::io(Some(dst.to_path_buf()), e)),
+        }
+        let new = pending.join("new");
+        staged
+            .into_temp()
+            .persist(&new)
+            .map_err(|e| Error::io(Some(new), e.error))?;
+        rename(&pending, &self.rollback_path(key))
+    }
+
+    fn recover_refresh(&self, key: &str, work: &Path) -> Result<()> {
+        let journal = self.rollback_path(key);
+        // A different binding can publish a new manifest after a Rust writer
+        // exits. In that case the journal belongs to an older cache entry.
+        if !journal
+            .join("new")
+            .try_exists()
+            .map_err(|e| Error::io(Some(journal.clone()), e))?
+            && read_optional(&journal.join("manifest"))? == read_optional(&self.meta_path(key))?
+        {
+            let target = journal.join("target");
+            let name = fs::read_to_string(&target).map_err(|e| Error::io(Some(target), e))?;
+            if Path::new(&name).file_name() != Some(std::ffi::OsStr::new(&name))
+                || !matches_blob_key(&name, key)
+            {
+                return Err(Error::Integrity {
+                    key: key.to_string(),
+                    detail: "invalid rollback target".into(),
+                });
+            }
+            let dir = self.fanout_dir(key);
+            let dst = dir.join(name);
+            let prior = journal.join("prior");
+            match fs::symlink_metadata(prior.join("blob")) {
+                Ok(_) => rename(&prior.join("blob"), &dst)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // A prior directory with no blob means an earlier recovery
+                    // already restored the canonical slot.
+                    if !prior.try_exists().map_err(|e| Error::io(Some(prior), e))? {
+                        remove_if_present(&dst)?;
+                    }
+                }
+                Err(e) => return Err(Error::io(Some(prior), e)),
+            }
+            let legacy = journal.join("legacy");
+            for entry in fs::read_dir(&legacy).map_err(|e| Error::io(Some(legacy.clone()), e))? {
+                let entry = entry.map_err(|e| Error::io(Some(legacy.clone()), e))?;
+                rename(&entry.path(), &dir.join(entry.file_name()))?;
+            }
+        }
+        rename(&journal, &work.join("retired"))
+    }
+
     /// Find the blob for `key` regardless of its (debug-only) extension. The
     /// filesystem is the index — there is no separate database.
     fn find_blob(&self, key: &str) -> Option<PathBuf> {
@@ -107,6 +194,18 @@ fn matches_blob_key(name: &str, key: &str) -> bool {
 
 fn create_dir_all(path: &Path) -> Result<()> {
     fs::create_dir_all(path).map_err(|e| Error::io(Some(path.to_path_buf()), e))
+}
+
+fn rename(from: &Path, to: &Path) -> Result<()> {
+    fs::rename(from, to).map_err(|e| Error::io(Some(to.to_path_buf()), e))
+}
+
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io(Some(path.to_path_buf()), e)),
+    }
 }
 
 /// Write `bytes` to `dst` atomically: stage in the same directory, then rename,
@@ -171,12 +270,9 @@ impl Store for LocalStore {
     }
 
     fn get_meta(&self, key: &str) -> Result<Option<Manifest>> {
-        let path = self.meta_path(key);
-        match fs::read(&path) {
-            Ok(data) => Ok(Some(Manifest::from_json_bytes(&data)?)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(Error::io(Some(path), e)),
-        }
+        read_optional(&self.meta_path(key))?
+            .map(|data| Manifest::from_json_bytes(&data))
+            .transpose()
     }
 
     fn put_meta(&self, key: &str, manifest: &Manifest) -> Result<()> {
@@ -227,21 +323,38 @@ impl Store for LocalStore {
         } else {
             dst
         };
-        if canonical_is_file {
-            // A cleanup failure must leave the canonical blob and manifest in sync.
-            for path in legacy.drain(..) {
-                remove_if_present(&path)?;
-            }
+        if legacy.is_empty() {
+            staged
+                .into_temp()
+                .persist(&dst)
+                .map_err(|e| Error::io(Some(dst.clone()), e.error))?;
+            return Ok(dst);
         }
-        staged
-            .into_temp()
-            .persist(&dst)
-            .map_err(|e| Error::io(Some(dst.clone()), e.error))?;
-        if refresh {
-            // Keep legacy copies readable until the new slot is published.
+        let work = tempfile::tempdir_in(&dir).map_err(|e| Error::io(Some(dir), e))?;
+        self.stage_refresh(key, &dst, staged, work.path())?;
+        let journal = self.rollback_path(key);
+        let published = (|| {
+            rename(&journal.join("new"), &dst)?;
+            legacy.sort_unstable();
             for path in legacy {
-                remove_if_present(&path)?;
+                let ty = match fs::symlink_metadata(&path) {
+                    Ok(meta) => meta.file_type(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(Error::io(Some(path), e)),
+                };
+                if ty.is_dir() {
+                    // Preserve the existing error for an invalid blob directory.
+                    remove_if_present(&path)?;
+                } else {
+                    let backup = journal.join("legacy").join(path.file_name().unwrap());
+                    fs::rename(&path, backup).map_err(|e| Error::io(Some(path), e))?;
+                }
             }
+            rename(&journal, &work.path().join("retired"))
+        })();
+        if let Err(err) = published {
+            self.recover_refresh(key, work.path())?;
+            return Err(err);
         }
         Ok(dst)
     }
@@ -283,6 +396,15 @@ impl Store for LocalStore {
         // Blocking exclusive flock; released when the BlobLock (fd) drops.
         file.lock_exclusive()
             .map_err(|e| Error::io(Some(path), e))?;
+        let journal = self.rollback_path(key);
+        if journal
+            .try_exists()
+            .map_err(|e| Error::io(Some(journal.clone()), e))?
+        {
+            let dir = self.fanout_dir(key);
+            let work = tempfile::tempdir_in(&dir).map_err(|e| Error::io(Some(dir), e))?;
+            self.recover_refresh(key, work.path())?;
+        }
         Ok(BlobLock::new(file))
     }
 }
@@ -395,6 +517,57 @@ mod tests {
         assert!(store.commit_blob(&key, staged, "nc").is_err());
         assert_eq!(store.get_blob_hinted(&key, "nc"), Some(old.clone()));
         assert_eq!(fs::read(old).unwrap(), b"legacy");
+    }
+
+    #[test]
+    fn failed_publish_keeps_both_blob_slots() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(root.path());
+        let key = crate::key::cache_key("file:///data.nc");
+        let canonical = store.blob_path(&key, "nc");
+        let legacy = store.blob_path(&key, "bin");
+        create_dir_all(&store.fanout_dir(&key)).unwrap();
+        fs::write(&canonical, b"canonical").unwrap();
+        fs::write(&legacy, b"legacy").unwrap();
+
+        let staged = store.new_staging().unwrap();
+        fs::remove_file(staged.path()).unwrap();
+        assert!(store.commit_blob(&key, staged, "nc").is_err());
+        assert_eq!(fs::read(canonical).unwrap(), b"canonical");
+        assert_eq!(fs::read(legacy).unwrap(), b"legacy");
+    }
+
+    #[test]
+    fn lock_recovers_an_interrupted_duplicate_refresh() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(root.path());
+        let key = crate::key::cache_key("file:///data.nc");
+        let canonical = store.blob_path(&key, "nc");
+        let legacy = store.blob_path(&key, "bin");
+        let journal = store.rollback_path(&key);
+        create_dir_all(&store.fanout_dir(&key)).unwrap();
+        fs::write(&canonical, b"canonical").unwrap();
+        fs::write(&legacy, b"legacy").unwrap();
+        {
+            let _lock = store.lock(&key).unwrap();
+            let staged = store.new_staging().unwrap();
+            fs::write(staged.path(), b"interrupted").unwrap();
+            let work = tempfile::tempdir_in(store.fanout_dir(&key)).unwrap();
+            store
+                .stage_refresh(&key, &canonical, staged, work.path())
+                .unwrap();
+            rename(&journal.join("new"), &canonical).unwrap();
+            rename(
+                &legacy,
+                &journal.join("legacy").join(legacy.file_name().unwrap()),
+            )
+            .unwrap();
+        }
+
+        let _lock = store.lock(&key).unwrap();
+        assert_eq!(fs::read(canonical).unwrap(), b"canonical");
+        assert_eq!(fs::read(legacy).unwrap(), b"legacy");
+        assert!(!journal.exists());
     }
 
     #[test]

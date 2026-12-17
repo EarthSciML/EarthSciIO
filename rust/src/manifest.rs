@@ -45,7 +45,7 @@ pub struct Manifest {
     pub source_loader: Option<String>,
     /// The resolved source URL whose sha256 is this blob's cache key.
     pub url: String,
-    /// SHA-256 of the exact candidate URL that supplied the HTTP validators.
+    /// Fingerprint of the effective URL that supplied the HTTP validators.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validator_url_sha256: Option<String>,
 }

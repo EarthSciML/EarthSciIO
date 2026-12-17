@@ -36,7 +36,7 @@ use crate::manifest::{AbsentMarker, Manifest, MANIFEST_SCHEMA};
 use crate::offline;
 use crate::store::{LocalStore, StagingFile, Store, StoreRegistry};
 use crate::transport::{
-    CdsTransport, Conditional, FetchResult, FetchStatus, FileTransport, HttpTransport, S3Transport,
+    CdsTransport, Conditional, FetchStatus, FileTransport, HttpTransport, S3Transport, ScopedFetch,
     Transport, TransportRegistry,
 };
 use crate::validate::{self, CacheDecision, SourceState, Temporal};
@@ -322,6 +322,26 @@ impl Cache {
         sources.extend_from_slice(req.mirrors);
 
         let mut last_err: Option<Error> = None;
+        let conditional = prior.as_ref().and_then(|m| {
+            let scope = m.validator_url_sha256.as_deref()?;
+            (use_validators
+                && (m.etag.is_some() || m.last_modified.is_some())
+                && req
+                    .expected_checksum
+                    .is_none_or(|expected| expected.eq_ignore_ascii_case(&m.sha256_content)))
+            .then(|| {
+                (
+                    scope,
+                    Conditional {
+                        etag: m.etag.clone(),
+                        last_modified: m.last_modified.clone(),
+                    },
+                )
+            })
+        });
+        let validators = conditional
+            .as_ref()
+            .map(|(scope, conditional)| (*scope, conditional));
         // Track whether EVERY source reported a definitive absence, so the
         // caller can distinguish "the object is not there" from "we could not
         // find out" (see Error::is_not_found).
@@ -338,26 +358,13 @@ impl Cache {
                 });
                 continue;
             };
-            let candidate_hash = cache_key(src);
-            let conditional = match &prior {
-                Some(m)
-                    if use_validators
-                        && m.validator_url_sha256.as_ref() == Some(&candidate_hash)
-                        && req.expected_checksum.is_none_or(|expected| {
-                            expected.eq_ignore_ascii_case(&m.sha256_content)
-                        }) =>
-                {
-                    Conditional {
-                        etag: m.etag.clone(),
-                        last_modified: m.last_modified.clone(),
-                    }
-                }
-                _ => Conditional::default(),
-            };
             let staging = self.store.new_staging()?;
-            match transport.fetch_hashed(src, staging.path(), &conditional, auth.as_deref()) {
-                Ok((result, _))
-                    if result.status == FetchStatus::NotModified && conditional.is_empty() =>
+            match transport.fetch_scoped(src, staging.path(), validators, auth.as_deref()) {
+                Ok(fetched)
+                    if fetched.result.status == FetchStatus::NotModified
+                        && validators.is_none_or(|(scope, _)| {
+                            Some(scope) != fetched.validator_url_sha256.as_deref()
+                        }) =>
                 {
                     all_not_found = false;
                     last_err = Some(Error::Transport {
@@ -366,7 +373,7 @@ impl Cache {
                     });
                 }
                 Ok(fetched) => {
-                    return self.commit_result(key, req, candidate_hash, fetched, prior, staging);
+                    return self.commit_result(key, req, fetched, prior, staging);
                 }
                 Err(e) => {
                     all_not_found &= e.is_not_found();
@@ -394,14 +401,15 @@ impl Cache {
         &self,
         key: &str,
         req: &FetchRequest,
-        candidate_hash: String,
-        // As returned by `fetch_hashed`: the fetch outcome plus the sha256 the
-        // transport hashed in transit (when it did).
-        fetched: (FetchResult, Option<String>),
+        fetched: ScopedFetch,
         prior: Option<Manifest>,
         staging: StagingFile,
     ) -> Result<CachedBlob> {
-        let (result, sha_in_transit) = fetched;
+        let ScopedFetch {
+            result,
+            sha_in_transit,
+            validator_url_sha256,
+        } = fetched;
         match result.status {
             FetchStatus::NotModified => {
                 // 304: the existing blob is still valid. Refresh fetched_at +
@@ -479,8 +487,8 @@ impl Cache {
                     source_loader: req.source_loader.map(str::to_string),
                     // The manifest records the *canonical* URL, never a mirror.
                     url: req.resolved_url.to_string(),
-                    validator_url_sha256: (result.etag.is_some() || result.last_modified.is_some())
-                        .then_some(candidate_hash),
+                    validator_url_sha256: validator_url_sha256
+                        .filter(|_| result.etag.is_some() || result.last_modified.is_some()),
                 };
                 self.store.put_meta(key, &manifest)?;
                 Ok(CachedBlob {

@@ -211,6 +211,7 @@ def test_mirror_failover_does_not_reuse_another_mirrors_validator(
     cache_root, tmp_path, monkeypatch
 ):
     from earthsciio.backends.http import HttpTransport
+    from earthsciio.cachekey import validator_url_key
     from earthsciio.errors import TransportError
     from earthsciio.transport import DOWNLOADED, NOT_MODIFIED, FetchResult
 
@@ -221,7 +222,7 @@ def test_mirror_failover_does_not_reuse_another_mirrors_validator(
     def fetch(self, url, dest, conditional, auth):
         if url not in available:
             raise TransportError("mirror unavailable")
-        if conditional and conditional.get("last_modified"):
+        if conditional and conditional.get("validator_url_sha256") == validator_url_key(url):
             return FetchResult(NOT_MODIFIED)
         pathlib.Path(dest).write_bytes(available[url])
         return FetchResult(DOWNLOADED, last_modified="Wed, 16 Dec 2026 12:00:00 GMT")
@@ -239,6 +240,7 @@ def test_revalidation_scopes_validators_to_the_serving_url(cache_root, monkeypat
     from dataclasses import replace
 
     from earthsciio.backends.http import HttpTransport
+    from earthsciio.cachekey import validator_url_key
     from earthsciio.errors import TransportError
     from earthsciio.transport import DOWNLOADED, NOT_MODIFIED, FetchResult
 
@@ -250,7 +252,7 @@ def test_revalidation_scopes_validators_to_the_serving_url(cache_root, monkeypat
     def fetch(self, url, dest, conditional, auth):
         if url not in available:
             raise TransportError("origin unavailable")
-        if conditional and conditional.get("etag") == etag:
+        if conditional and conditional.get("validator_url_sha256") == validator_url_key(url):
             return FetchResult(NOT_MODIFIED)
         pathlib.Path(dest).write_bytes(available[url])
         return FetchResult(DOWNLOADED, etag=etag)
@@ -259,7 +261,7 @@ def test_revalidation_scopes_validators_to_the_serving_url(cache_root, monkeypat
     cache = Cache(root=cache_root)
     options = {"temporal": Temporal.incomplete(3600)}
     first = cache.fetch(primary, mirrors=[mirror], **options)
-    assert first.manifest.validator_url_sha256 == cache_key(mirror)
+    assert first.manifest.validator_url_sha256 == validator_url_key(mirror)
     assert "synthetic-secret" not in first.manifest.to_json()
     assert cache.fetch(primary, mirrors=[mirror], **options).status == "not_modified"
 

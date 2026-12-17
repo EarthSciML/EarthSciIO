@@ -82,6 +82,7 @@ end
 resolved — UTF-8, no trailing newline, no normalization — so all three language
 tracks hash the identical byte string and share the cache."""
 cache_key(resolved_url::AbstractString) = bytes2hex(sha256(codeunits(resolved_url)))
+_validator_url_key(url::AbstractString) = cache_key("earthsciio-validator-url-v1:" * url)
 
 """Sub-range request: `#bytes=<a>-<b>` is appended before hashing, so a
 byte-slice is its own cache entry."""
@@ -601,19 +602,26 @@ function _fetch_candidates(c::Cache, url::String, mirrors, staged, meta, auth_re
     for cand in candidates
         try
             transport = TRANSPORT_REGISTRY[url_scheme(cand)]
-            candidate_hash = cache_key(cand)
-            conditional = meta !== nothing && meta.validator_url_sha256 == candidate_hash &&
-                (meta.etag !== nothing || meta.last_modified !== nothing) ?
-                (etag = meta.etag, last_modified = meta.last_modified) : NamedTuple()
+            candidate_hash = _validator_url_key(cand)
+            conditional = NamedTuple()
+            if meta !== nothing && meta.validator_url_sha256 !== nothing &&
+                    (meta.etag !== nothing || meta.last_modified !== nothing)
+                if transport isa Union{HttpTransport, S3Transport}
+                    conditional = (; meta.etag, meta.last_modified, validator_url_sha256 = meta.validator_url_sha256)
+                elseif meta.validator_url_sha256 == candidate_hash
+                    conditional = (; meta.etag, meta.last_modified)
+                end
+            end
             res = fetch!(
                 transport, cand, staged;
                 conditional = conditional,
                 auth = auth,
                 store_read = store_read
             )
-            res.status == :not_modified && isempty(conditional) &&
+            serving_hash = something(res.validator_url_sha256, candidate_hash)
+            res.status == :not_modified && (isempty(conditional) || serving_hash != meta.validator_url_sha256) &&
                 error("304 Not Modified on an unconditional request")
-            return res, candidate_hash
+            return res, serving_hash
         catch err
             err isa InterruptException && rethrow()
             length(candidates) == 1 && rethrow()

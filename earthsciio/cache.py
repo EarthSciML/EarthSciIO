@@ -44,7 +44,7 @@ from dataclasses import dataclass, replace
 
 from . import validate
 from .auth import coerce_auth
-from .cachekey import cache_key, sha256_file
+from .cachekey import cache_key, sha256_file, validator_url_key
 from .config import resolve_offline, resolve_revalidate_file
 from .errors import CacheMiss, FetchError, IntegrityError, TransportError
 from .manifest import AbsentMarker, Manifest, utc_now_rfc3339
@@ -295,7 +295,11 @@ class Cache:
             and (not expected_checksum or prior.sha256_content.lower() == expected_checksum.lower())
             and (prior.etag or prior.last_modified)
         ):
-            validators = {"etag": prior.etag, "last_modified": prior.last_modified}
+            validators = {
+                "etag": prior.etag,
+                "last_modified": prior.last_modified,
+                "validator_url_sha256": prior.validator_url_sha256,
+            }
         # Resolve auth up front: a declared-but-unknown realm is fail-closed.
         resolver = self.auth.resolve(auth_realm)
 
@@ -306,16 +310,19 @@ class Cache:
         # transient failure among them) — see TransportError.not_found.
         errs: list[BaseException] = []
         for candidate in candidates:
-            candidate_hash = cache_key(candidate)
-            conditional = (
-                validators if validators and prior.validator_url_sha256 == candidate_hash else None
-            )
             try:
                 transport = transport_registry.create(scheme_of(candidate))
             except Exception as exc:  # unknown scheme / registration gap
                 last_err = exc
                 errs.append(exc)
                 continue
+            candidate_hash = validator_url_key(candidate)
+            conditional = None
+            if validators:
+                if getattr(transport, "scopes_validators", False):
+                    conditional = validators
+                elif prior.validator_url_sha256 == candidate_hash:
+                    conditional = {"etag": prior.etag, "last_modified": prior.last_modified}
             # Two attempts at most: the conditional GET, then — only if the store
             # turns out to hold validators without their blob — an unconditional
             # one. Without the retry that state is terminal (the server keeps
@@ -339,7 +346,10 @@ class Cache:
                     failed = True
                     break
                 try:
-                    if result.status == NOT_MODIFIED and attempt is None:
+                    serving_hash = getattr(result, "validator_url_sha256", None) or candidate_hash
+                    if result.status == NOT_MODIFIED and (
+                        attempt is None or serving_hash != prior.validator_url_sha256
+                    ):
                         _safe_unlink(staged)
                         raise _StaleValidators(resolved_url)
                     return self._commit(
@@ -350,7 +360,7 @@ class Cache:
                         source_loader,
                         auth_realm,
                         expected_checksum,
-                        candidate_hash,
+                        serving_hash,
                         prior,
                     )
                 except _StaleValidators as exc:
@@ -378,7 +388,7 @@ class Cache:
         source_loader,
         auth_realm,
         expected_checksum,
-        candidate_hash,
+        serving_hash,
         prior,
     ) -> CacheEntry:
         if result.status == NOT_MODIFIED:
@@ -432,7 +442,7 @@ class Cache:
             last_modified=result.last_modified,
             source_loader=source_loader,
             auth_realm=auth_realm,
-            validator_url_sha256=candidate_hash if result.etag or result.last_modified else None,
+            validator_url_sha256=serving_hash if result.etag or result.last_modified else None,
         )
         self.store.put_meta(key, manifest)
         return CacheEntry(key, blob, manifest, DOWNLOADED)
