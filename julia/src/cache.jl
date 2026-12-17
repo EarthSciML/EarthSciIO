@@ -574,8 +574,8 @@ function _locked_fetch(
                 # An interrupted publish must leave the old validators unusable.
                 put_meta!(c.store, key, _update_manifest(meta; validator_url_sha256 = nothing))
             end
-            committed = put_blob!(
-                c.store, key, staged; ext = url_ext(url), had_blob = bp !== nothing
+            committed = _put_fetched_blob!(
+                c.store, key, staged, url_ext(url), bp !== nothing
             )
             remove_absent!(c.store, key)   # a download always wins over an absence
             manifest = Manifest(

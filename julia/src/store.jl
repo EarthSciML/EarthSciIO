@@ -93,6 +93,11 @@ function put_blob!(
     return target
 end
 
+_put_fetched_blob!(s::Store, key, staged, ext, had_blob) =
+    put_blob!(s, key, staged; ext = ext)
+_put_fetched_blob!(s::LocalStore, key, staged, ext, had_blob) =
+    put_blob!(s, key, staged; ext = ext, had_blob = had_blob)
+
 get_meta(s::LocalStore, key::AbstractString) = read_manifest(_metapath(s, key))
 
 function put_meta!(s::LocalStore, key::AbstractString, m::Manifest)

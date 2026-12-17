@@ -184,6 +184,33 @@ end
     @test c.store.root == root
 end
 
+struct ExtOnlyStore <: EarthSciIO.Store
+    inner::LocalStore
+end
+
+EarthSciIO.get_blob(s::ExtOnlyStore, key::AbstractString) = EarthSciIO.get_blob(s.inner, key)
+EarthSciIO.get_meta(s::ExtOnlyStore, key::AbstractString) = EarthSciIO.get_meta(s.inner, key)
+EarthSciIO.staging_path(s::ExtOnlyStore) = EarthSciIO.staging_path(s.inner)
+EarthSciIO.put_blob!(s::ExtOnlyStore, key::AbstractString, staged::AbstractString; ext = "") =
+    EarthSciIO.put_blob!(s.inner, key, staged; ext = ext)
+EarthSciIO.put_meta!(s::ExtOnlyStore, key::AbstractString, m::EarthSciIO.Manifest) =
+    EarthSciIO.put_meta!(s.inner, key, m)
+EarthSciIO.lock_key(f::Function, s::ExtOnlyStore, key::AbstractString) =
+    EarthSciIO.lock_key(f, s.inner, key)
+
+@testset "online fetch supports custom stores with the ext keyword" begin
+    mktempdir() do dir
+        src = joinpath(dir, "source.nc")
+        write(src, b"custom store payload")
+        cache = Cache(ExtOnlyStore(LocalStore(joinpath(dir, "cache"))); offline = false)
+
+        entry = fetch_blob(cache, "file://$src")
+        @test entry.status == :downloaded
+        @test endswith(entry.path, ".nc")
+        @test read(entry.path) == b"custom store payload"
+    end
+end
+
 @testset "put_blob!: lone legacy symlink and first-write hint" begin
     st = LocalStore(mktempdir())
     key = cache_key("file:///data.nc")

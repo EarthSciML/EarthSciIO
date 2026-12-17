@@ -138,13 +138,15 @@ impl LocalStore {
         Ok(move_prior)
     }
 
+    fn refresh_pending(&self, key: &str, journal: &Path) -> Result<bool> {
+        // The manifest is written last. A changed manifest supersedes this
+        // journal, including when another binding published it.
+        Ok(read_optional(&journal.join("manifest"))? == read_optional(&self.meta_path(key))?)
+    }
+
     fn recover_refresh(&self, key: &str, work: &Path) -> Result<()> {
         let journal = self.rollback_path(key);
-        // The manifest is written last, so a manifest that still matches the
-        // snapshot means the refresh never committed. A different binding can
-        // also publish a new manifest after a Rust writer exits; the journal
-        // then belongs to an older cache entry and is only retired.
-        if read_optional(&journal.join("manifest"))? == read_optional(&self.meta_path(key))? {
+        if self.refresh_pending(key, &journal)? {
             let published = !journal
                 .join("new")
                 .try_exists()
@@ -251,7 +253,7 @@ fn remove_if_present(path: &Path) -> Result<()> {
 }
 
 impl LocalStore {
-    /// Commit `staged` for `key`, then write `manifest` if one is given. When
+    /// Commit `staged` for `key`, then publish its manifest. When
     /// duplicate blob slots must be cleaned up, the commit is journaled until
     /// the manifest is written so that an interrupted refresh rolls back to the
     /// prior blob and manifest (see [`Store::settle`]).
@@ -260,8 +262,8 @@ impl LocalStore {
         key: &str,
         staged: StagingFile,
         ext: &str,
-        manifest: Option<&Manifest>,
         had_blob: bool,
+        publish_manifest: impl FnOnce() -> Result<()>,
     ) -> Result<PathBuf> {
         let dir = self.fanout_dir(key);
         create_dir_all(&dir)?;
@@ -303,9 +305,7 @@ impl LocalStore {
                 .into_temp()
                 .persist(&dst)
                 .map_err(|e| Error::io(Some(dst.clone()), e.error))?;
-            if let Some(manifest) = manifest {
-                self.put_meta(key, manifest)?;
-            }
+            publish_manifest()?;
             return Ok(dst);
         }
         let work = tempfile::tempdir_in(&dir).map_err(|e| Error::io(Some(dir), e))?;
@@ -333,9 +333,7 @@ impl LocalStore {
             }
             // Writing the manifest commits the refresh; until then recovery
             // restores the prior blob slots.
-            if let Some(manifest) = manifest {
-                self.put_meta(key, manifest)?;
-            }
+            publish_manifest()?;
             rename(&journal, &work.path().join("retired"))
         })();
         if let Err(err) = published {
@@ -400,7 +398,7 @@ impl Store for LocalStore {
     }
 
     fn commit_blob(&self, key: &str, staged: StagingFile, ext: &str) -> Result<PathBuf> {
-        self.commit(key, staged, ext, None, true)
+        self.commit(key, staged, ext, true, || Ok(()))
     }
 
     fn commit_entry(
@@ -411,21 +409,38 @@ impl Store for LocalStore {
         manifest: &Manifest,
         had_blob: bool,
     ) -> Result<PathBuf> {
-        self.commit(key, staged, ext, Some(manifest), had_blob)
+        self.commit(key, staged, ext, had_blob, || self.put_meta(key, manifest))
     }
 
     fn settle(&self, key: &str) -> Result<()> {
-        // A journal means a refresh is in progress or was interrupted. Taking
-        // the lock waits for a live writer and recovers after a dead one, so a
-        // lock-free reader sees the prior or the committed blob and manifest
-        // pair, never a mix.
         let journal = self.rollback_path(key);
-        if journal
+        if !journal
             .try_exists()
-            .map_err(|e| Error::io(Some(journal), e))?
+            .map_err(|e| Error::io(Some(journal.clone()), e))?
         {
-            drop(self.lock(key)?);
+            return Ok(());
         }
+        {
+            // Compare against a stable journal using a read-only lock file.
+            // A changed manifest lets the next writer retire the journal.
+            let path = self.lock_path(key);
+            let _lock = match fs::File::open(&path) {
+                Ok(file) => {
+                    FileExt::lock_shared(&file).map_err(|e| Error::io(Some(path), e))?;
+                    Some(file)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(Error::io(Some(path), e)),
+            };
+            if !journal
+                .try_exists()
+                .map_err(|e| Error::io(Some(journal.clone()), e))?
+                || !self.refresh_pending(key, &journal)?
+            {
+                return Ok(());
+            }
+        }
+        drop(self.lock(key)?);
         Ok(())
     }
 
@@ -692,6 +707,41 @@ mod tests {
     }
 
     #[test]
+    fn offline_read_uses_a_committed_refresh_without_cleaning_the_journal() {
+        let root = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(root.path());
+        let url = "file:///data.nc";
+        let key = crate::key::cache_key(url);
+        let (canonical, legacy) = interrupt_duplicate_refresh(&store, url);
+        let new = manifest(url, &crate::key::sha256_hex(b"next!"), 5);
+        store.put_meta(&key, &new).unwrap();
+
+        let lock_path = store.lock_path(&key);
+        let permissions = fs::metadata(&lock_path).unwrap().permissions();
+        let mut read_only = permissions.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&lock_path, read_only).unwrap();
+        let cache = crate::Cache::builder()
+            .data_dir(root.path())
+            .offline(true)
+            .verify_on_read(true)
+            .build()
+            .unwrap();
+        let result = cache.get_offline(url);
+        fs::set_permissions(&lock_path, permissions).unwrap();
+
+        let blob = result.unwrap();
+        assert_eq!(blob.path, canonical);
+        assert_eq!(blob.manifest, new);
+        assert_eq!(fs::read(&blob.path).unwrap(), b"next!");
+        assert!(!legacy.exists());
+        let journal = store.rollback_path(&key);
+        assert!(journal.exists());
+        let _lock = store.lock(&key).unwrap();
+        assert!(!journal.exists());
+    }
+
+    #[test]
     fn duplicate_refresh_commits_blob_and_manifest_together() {
         let root = tempfile::tempdir().unwrap();
         let store = LocalStore::new(root.path());
@@ -701,24 +751,37 @@ mod tests {
         let legacy = store.blob_path(&key, "bin");
         create_dir_all(&store.fanout_dir(&key)).unwrap();
         fs::write(&canonical, b"prior").unwrap();
-        fs::write(&legacy, b"prior").unwrap();
+        fs::write(&legacy, b"legacy").unwrap();
         let old = manifest(url, &crate::key::sha256_hex(b"prior"), 5);
         store.put_meta(&key, &old).unwrap();
 
-        // A manifest that cannot be written rolls the blob back with it.
-        let meta_dir = store.meta_dir();
-        let blocked = meta_dir.with_extension("moved");
-        rename(&meta_dir, &blocked).unwrap();
-        fs::write(&meta_dir, b"not a directory").unwrap();
         let staged = store.new_staging().unwrap();
         fs::write(staged.path(), b"next!").unwrap();
         let new = manifest(url, &crate::key::sha256_hex(b"next!"), 5);
-        assert!(store.commit_entry(&key, staged, "nc", &new, true).is_err());
-        fs::remove_file(&meta_dir).unwrap();
-        rename(&blocked, &meta_dir).unwrap();
+        let result = store.commit(&key, staged, "nc", true, || {
+            assert_eq!(fs::read(&canonical).unwrap(), b"next!");
+            assert!(!legacy.exists());
+            let backup = store.rollback_path(&key).join("legacy");
+            assert_eq!(
+                fs::read(backup.join(legacy.file_name().unwrap())).unwrap(),
+                b"legacy"
+            );
+            assert_eq!(store.get_meta(&key).unwrap().unwrap(), old);
+            Err(Error::io(
+                Some(store.meta_path(&key)),
+                std::io::Error::other("injected manifest write failure"),
+            ))
+        });
+        assert!(matches!(
+            result,
+            Err(Error::Io { path: Some(path), source })
+                if path == store.meta_path(&key)
+                    && source.to_string() == "injected manifest write failure"
+        ));
         assert_eq!(fs::read(&canonical).unwrap(), b"prior");
-        assert_eq!(fs::read(&legacy).unwrap(), b"prior");
+        assert_eq!(fs::read(&legacy).unwrap(), b"legacy");
         assert_eq!(store.get_meta(&key).unwrap().unwrap(), old);
+        assert!(!store.rollback_path(&key).exists());
 
         let staged = store.new_staging().unwrap();
         fs::write(staged.path(), b"next!").unwrap();

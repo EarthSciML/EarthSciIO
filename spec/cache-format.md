@@ -385,9 +385,10 @@ prior blob is hard-linked into the directory, or moved there when the
 filesystem refuses the link, so no copy of its contents is made. If the writer
 exits mid-refresh, the next Rust process to take the key lock restores the
 prior blob slots unless the manifest already changed. A Rust reader that finds
-the rollback directory takes the key lock first, so a lock-free hit or offline
-read waits for a live writer and recovers after a dead one rather than pairing
-the replacement with the old manifest.
+the rollback directory checks the manifest under a shared, read-only lock.
+If the manifest changed, the reader can use the committed entry and leave
+journal cleanup to the next writer. Otherwise, the reader takes the exclusive
+lock to recover the entry before reading.
 
 The atomic rename is the real guarantee — a reader never sees a partial file
 even without taking the lock. The advisory lock merely prevents redundant
