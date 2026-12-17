@@ -122,6 +122,12 @@ jobs:
         run: python conformance/verify.py
       - name: Cross-language native-array equality (offline)
         run: ./conformance/run_conformance.sh "${{ runner.temp }}/conformance-dumps"
+      - name: Julia-to-Rust cache refresh
+        env:
+          ESIO_JULIA_ENV: ${{ github.workspace }}/conformance/.julia-env
+        run: >-
+          cargo test --locked --manifest-path rust/Cargo.toml --test fetch_cache_offline
+          julia_then_rust_refresh_keeps_legacy_path -- --ignored --exact
       - name: Upload native-array dumps
         if: always()
         uses: actions/upload-artifact@v7

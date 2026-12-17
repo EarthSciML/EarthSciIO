@@ -109,6 +109,71 @@ fn failed_legacy_cleanup_keeps_the_prior_blob_and_manifest() {
     assert_eq!(std::fs::read(retained.path).unwrap(), b"old");
 }
 
+#[test]
+#[ignore = "requires the Julia environment prepared by cross-language CI"]
+fn julia_then_rust_refresh_keeps_legacy_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("data.nc");
+    let url = format!("file://{}", source.display());
+    let req = FetchRequest::new(&url);
+    let online = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(false)
+        .revalidate_file_sources(true)
+        .build()
+        .unwrap();
+
+    std::fs::write(&source, b"old").unwrap();
+    let julia_project = std::env::var_os("ESIO_JULIA_ENV").expect("set ESIO_JULIA_ENV");
+    let julia = std::process::Command::new("julia")
+        .env("JULIA_PROJECT", julia_project)
+        .args([
+            "--startup-file=no",
+            "-e",
+            r#"
+                using EarthSciIO
+                root, source, url = ARGS
+                store = LocalStore(root)
+                online = Cache(store; offline = false, revalidate_file = true)
+                old = fetch_blob(online, url)
+                legacy = splitext(old.path)[1] * ".bin"
+                mv(old.path, legacy)
+                write(source, "Julia refresh")
+                @assert fetch_blob(online, url).status == :downloaded
+                offline = Cache(store; offline = true, verify = true)
+                held = fetch_blob(offline, url).path
+                @assert held == legacy
+                print(held)
+            "#,
+            "--",
+        ])
+        .arg(tmp.path())
+        .arg(&source)
+        .arg(&url)
+        .output()
+        .unwrap();
+    assert!(
+        julia.status.success(),
+        "{}",
+        String::from_utf8_lossy(&julia.stderr)
+    );
+    let held = std::path::PathBuf::from(String::from_utf8(julia.stdout).unwrap());
+    assert_eq!(std::fs::read(&held).unwrap(), b"Julia refresh");
+
+    std::fs::write(&source, b"later Rust refresh").unwrap();
+    let refreshed = online.fetch(&req).unwrap();
+    assert_eq!(std::fs::read(&held).unwrap(), b"later Rust refresh");
+    assert_eq!(refreshed.path, held);
+    assert!(!held.with_extension("nc").exists());
+    let offline = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(true)
+        .verify_on_read(true)
+        .build()
+        .unwrap();
+    assert_eq!(offline.fetch(&req).unwrap().manifest, refreshed.manifest);
+}
+
 // --- http transport (hermetic localhost mock) -------------------------------
 
 /// A tiny HTTP/1.1 server: serves `body` with a fixed `ETag` on a normal GET,

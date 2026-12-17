@@ -202,31 +202,44 @@ impl Store for LocalStore {
         let canonical_is_file = canonical.as_ref().is_ok_and(|meta| meta.is_file());
         let refresh = canonical_is_file
             || self.meta_path(key).is_file()
-            || canonical.is_ok_and(|meta| meta.is_symlink() && dst.is_file());
+            || canonical
+                .as_ref()
+                .is_ok_and(|meta| meta.is_symlink() && dst.is_file());
         // Older writes using a mirror's extension may occupy another slot.
-        let remove_legacy = || -> Result<()> {
+        let mut legacy = Vec::new();
+        if refresh {
             let entries = fs::read_dir(&dir).map_err(|e| Error::io(Some(dir.clone()), e))?;
             for entry in entries {
                 let entry = entry.map_err(|e| Error::io(Some(dir.clone()), e))?;
                 if matches_blob_key(&entry.file_name().to_string_lossy(), key)
                     && entry.path() != dst
                 {
-                    remove_if_present(&entry.path())?;
+                    legacy.push(entry.path());
                 }
             }
-            Ok(())
+        }
+        // Match Julia: keep a lone legacy blob at the path readers already hold.
+        let dst = if canonical.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && legacy.len() == 1
+            && legacy[0].is_file()
+        {
+            legacy.remove(0)
+        } else {
+            dst
         };
         if canonical_is_file {
             // A cleanup failure must leave the canonical blob and manifest in sync.
-            remove_legacy()?;
+            for path in legacy.drain(..) {
+                remove_if_present(&path)?;
+            }
         }
         staged
             .into_temp()
             .persist(&dst)
             .map_err(|e| Error::io(Some(dst.clone()), e.error))?;
-        if refresh && !canonical_is_file {
-            // Keep the legacy copy readable until the new slot is published.
-            remove_legacy()?;
+        for path in legacy {
+            // Keep legacy copies readable until the new slot is published.
+            remove_if_present(&path)?;
         }
         Ok(dst)
     }
