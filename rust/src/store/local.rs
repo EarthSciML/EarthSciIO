@@ -200,14 +200,17 @@ impl Store for LocalStore {
         let dst = self.blob_path(key, ext);
         let canonical = fs::symlink_metadata(&dst);
         let canonical_is_file = canonical.as_ref().is_ok_and(|meta| meta.is_file());
+        let canonical_missing = canonical
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
         let refresh = canonical_is_file
             || self.meta_path(key).is_file()
             || canonical
                 .as_ref()
                 .is_ok_and(|meta| meta.is_symlink() && dst.is_file());
-        // Older writes using a mirror's extension may occupy another slot.
+        // A writer may have published a legacy blob before its manifest.
         let mut legacy = Vec::new();
-        if refresh {
+        if refresh || (canonical_missing && self.find_blob(key).is_some()) {
             let entries = fs::read_dir(&dir).map_err(|e| Error::io(Some(dir.clone()), e))?;
             for entry in entries {
                 let entry = entry.map_err(|e| Error::io(Some(dir.clone()), e))?;
@@ -219,10 +222,7 @@ impl Store for LocalStore {
             }
         }
         // Match Julia: keep a lone legacy blob at the path readers already hold.
-        let dst = if canonical.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            && legacy.len() == 1
-            && legacy[0].is_file()
-        {
+        let dst = if canonical_missing && legacy.len() == 1 && legacy[0].is_file() {
             legacy.remove(0)
         } else {
             dst
@@ -237,9 +237,11 @@ impl Store for LocalStore {
             .into_temp()
             .persist(&dst)
             .map_err(|e| Error::io(Some(dst.clone()), e.error))?;
-        for path in legacy {
+        if refresh {
             // Keep legacy copies readable until the new slot is published.
-            remove_if_present(&path)?;
+            for path in legacy {
+                remove_if_present(&path)?;
+            }
         }
         Ok(dst)
     }

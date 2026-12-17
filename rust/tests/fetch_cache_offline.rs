@@ -76,6 +76,38 @@ fn file_fetch_caches_then_reads_offline() {
 }
 
 #[test]
+fn rust_refreshes_a_legacy_blob_without_a_manifest_in_place() {
+    use earthsciio::store::{LocalStore, Store};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("data.nc");
+    std::fs::write(&source, b"new bytes").unwrap();
+    let url = format!("file://{}", source.display());
+    let key = cache_key(&url);
+    let store = LocalStore::new(tmp.path());
+    // Simulate a writer interrupted after publishing the blob.
+    let legacy = {
+        let _lock = store.lock(&key).unwrap();
+        let staged = store.new_staging().unwrap();
+        std::fs::write(staged.path(), b"old bytes").unwrap();
+        store.commit_blob(&key, staged, "bin").unwrap()
+    };
+
+    let online = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(false)
+        .build()
+        .unwrap();
+    let refreshed = online.fetch(&FetchRequest::new(&url)).unwrap();
+
+    // Julia can already hold this path from an unverified offline read.
+    assert_eq!(std::fs::read(&legacy).unwrap(), b"new bytes");
+    assert_eq!(refreshed.path, legacy);
+    assert!(!legacy.with_extension("nc").exists());
+    assert_eq!(store.get_meta(&key).unwrap(), Some(refreshed.manifest));
+}
+
+#[test]
 fn failed_legacy_cleanup_keeps_the_prior_blob_and_manifest() {
     let tmp = tempfile::tempdir().unwrap();
     let source = tmp.path().join("data.nc");
