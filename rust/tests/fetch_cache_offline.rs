@@ -75,6 +75,40 @@ fn file_fetch_caches_then_reads_offline() {
     assert!(miss.is_cache_miss());
 }
 
+#[test]
+fn failed_legacy_cleanup_keeps_the_prior_blob_and_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("data.nc");
+    std::fs::write(&source, b"old").unwrap();
+    let url = format!("file://{}", source.display());
+    let req = FetchRequest::new(&url);
+    let online = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(false)
+        .revalidate_file_sources(true)
+        .build()
+        .unwrap();
+    let old = online.fetch(&req).unwrap();
+
+    // A directory in the legacy slot makes remove_file fail even as root.
+    let legacy = old.path.with_extension("bin");
+    std::fs::create_dir(&legacy).unwrap();
+    std::fs::write(&source, b"new").unwrap();
+    let err = online.fetch(&req).unwrap_err();
+    assert!(matches!(err, earthsciio::Error::Io { path: Some(path), .. } if path == legacy));
+
+    let offline = Cache::builder()
+        .data_dir(tmp.path())
+        .offline(true)
+        .verify_on_read(true)
+        .build()
+        .unwrap();
+    let retained = offline.fetch(&req).unwrap();
+    assert_eq!(retained.path, old.path);
+    assert_eq!(retained.manifest, old.manifest);
+    assert_eq!(std::fs::read(retained.path).unwrap(), b"old");
+}
+
 // --- http transport (hermetic localhost mock) -------------------------------
 
 /// A tiny HTTP/1.1 server: serves `body` with a fixed `ETag` on a normal GET,

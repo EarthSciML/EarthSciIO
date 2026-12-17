@@ -198,15 +198,13 @@ impl Store for LocalStore {
         let dir = self.fanout_dir(key);
         create_dir_all(&dir)?;
         let dst = self.blob_path(key, ext);
-        let refresh = dst.is_file() || self.meta_path(key).is_file();
-        // Publish before dropping any legacy slot so a failed rename leaves
-        // the previous blob readable.
-        staged
-            .into_temp()
-            .persist(&dst)
-            .map_err(|e| Error::io(Some(dst.clone()), e.error))?;
+        let canonical = fs::symlink_metadata(&dst);
+        let canonical_is_file = canonical.as_ref().is_ok_and(|meta| meta.is_file());
+        let refresh = canonical_is_file
+            || self.meta_path(key).is_file()
+            || canonical.is_ok_and(|meta| meta.is_symlink() && dst.is_file());
         // Older writes using a mirror's extension may occupy another slot.
-        if refresh {
+        let remove_legacy = || -> Result<()> {
             let entries = fs::read_dir(&dir).map_err(|e| Error::io(Some(dir.clone()), e))?;
             for entry in entries {
                 let entry = entry.map_err(|e| Error::io(Some(dir.clone()), e))?;
@@ -216,6 +214,19 @@ impl Store for LocalStore {
                     remove_if_present(&entry.path())?;
                 }
             }
+            Ok(())
+        };
+        if canonical_is_file {
+            // A cleanup failure must leave the canonical blob and manifest in sync.
+            remove_legacy()?;
+        }
+        staged
+            .into_temp()
+            .persist(&dst)
+            .map_err(|e| Error::io(Some(dst.clone()), e.error))?;
+        if refresh && !canonical_is_file {
+            // Keep the legacy copy readable until the new slot is published.
+            remove_legacy()?;
         }
         Ok(dst)
     }

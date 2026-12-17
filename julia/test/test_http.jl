@@ -132,12 +132,18 @@ end
             mv(old.path, legacy)
             rm(source)
 
+            offline = Cache(cache.store; offline = true, verify = true)
+            pending = fetch_blob(offline, canonical)
+            @test pending.path == legacy
+
             mirrors = ["http://127.0.0.1:$port/data.bin"]
-            @test fetch_blob(cache, canonical; mirrors).status == :downloaded
+            refreshed = fetch_blob(cache, canonical; mirrors)
+            @test refreshed.status == :downloaded
+            @test read(pending.path) == b"current"
             reused = fetch_blob(cache, canonical; mirrors)
             @test reused.status == :not_modified
             @test read(reused.path) == b"current"
-            @test !ispath(legacy)
+            @test readdir(dirname(legacy)) == [basename(legacy)]
         end
     finally
         close(server)

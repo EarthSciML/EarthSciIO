@@ -66,14 +66,19 @@ function put_blob!(
     else
         string(key, startswith(ext, ".") ? ext : string(".", ext))
     end
+    prefix = string(key, ".")
+    prior = filter!(f -> f == key || startswith(f, prefix), readdir(dir; sort = false))
+    if length(prior) == 1
+        existing = only(prior)
+        # A reader may already hold the path to a lone legacy blob.
+        if existing != fname && isfile(joinpath(dir, existing))
+            fname = existing
+        end
+    end
     target = joinpath(dir, fname)
     Base.Filesystem.rename(staged, target)
-    # A legacy mirror may have used a different extension for the same key.
-    prefix = string(key, ".")
-    for f in readdir(dir; sort = false)
-        if f != fname && (f == key || startswith(f, prefix))
-            rm(joinpath(dir, f); force = true)
-        end
+    for f in prior
+        f == fname || rm(joinpath(dir, f); force = true)
     end
     return target
 end
