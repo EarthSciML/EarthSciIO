@@ -21,8 +21,8 @@ pub const MANIFEST_SCHEMA: &str = "earthsciio/manifest/v1";
 /// Validation + provenance record stored alongside every cached blob.
 ///
 /// `url`, `sha256_content`, `bytes`, and `fetched_at` are required; the
-/// remaining fields are always present but may be `null`. Credentials are
-/// **never** stored — only the `auth_realm` name.
+/// other base fields may be `null`. Validator provenance is omitted when
+/// unknown. Credentials are **never** stored — only the `auth_realm` name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -45,6 +45,9 @@ pub struct Manifest {
     pub source_loader: Option<String>,
     /// The resolved source URL whose sha256 is this blob's cache key.
     pub url: String,
+    /// SHA-256 of the exact candidate URL that supplied the HTTP validators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validator_url_sha256: Option<String>,
 }
 
 fn default_schema() -> String {

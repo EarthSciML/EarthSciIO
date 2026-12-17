@@ -307,15 +307,6 @@ impl Cache {
         use_validators: bool,
     ) -> Result<CachedBlob> {
         let prior = self.store.get_meta(key)?;
-        // With mirrors configured the manifest cannot tell us which candidate
-        // supplied the validators, so re-fetch unconditionally.
-        let conditional = match &prior {
-            Some(m) if use_validators && req.mirrors.is_empty() => Conditional {
-                etag: m.etag.clone(),
-                last_modified: m.last_modified.clone(),
-            },
-            _ => Conditional::default(),
-        };
 
         // Resolve the auth resolver up front — an unknown realm is a clean error.
         let auth: Option<Arc<dyn AuthResolver>> = match req.auth_realm {
@@ -347,10 +338,35 @@ impl Cache {
                 });
                 continue;
             };
+            let candidate_hash = cache_key(src);
+            let conditional = match &prior {
+                Some(m)
+                    if use_validators
+                        && m.validator_url_sha256.as_ref() == Some(&candidate_hash)
+                        && req.expected_checksum.is_none_or(|expected| {
+                            expected.eq_ignore_ascii_case(&m.sha256_content)
+                        }) =>
+                {
+                    Conditional {
+                        etag: m.etag.clone(),
+                        last_modified: m.last_modified.clone(),
+                    }
+                }
+                _ => Conditional::default(),
+            };
             let staging = self.store.new_staging()?;
             match transport.fetch_hashed(src, staging.path(), &conditional, auth.as_deref()) {
+                Ok((result, _))
+                    if result.status == FetchStatus::NotModified && conditional.is_empty() =>
+                {
+                    all_not_found = false;
+                    last_err = Some(Error::Transport {
+                        url: src.to_string(),
+                        detail: "304 Not Modified on an unconditional request".to_string(),
+                    });
+                }
                 Ok(fetched) => {
-                    return self.commit_result(key, req, src, fetched, prior.as_ref(), staging);
+                    return self.commit_result(key, req, candidate_hash, fetched, prior, staging);
                 }
                 Err(e) => {
                     all_not_found &= e.is_not_found();
@@ -378,11 +394,11 @@ impl Cache {
         &self,
         key: &str,
         req: &FetchRequest,
-        chosen_url: &str,
+        candidate_hash: String,
         // As returned by `fetch_hashed`: the fetch outcome plus the sha256 the
         // transport hashed in transit (when it did).
         fetched: (FetchResult, Option<String>),
-        prior: Option<&Manifest>,
+        prior: Option<Manifest>,
         staging: StagingFile,
     ) -> Result<CachedBlob> {
         let (result, sha_in_transit) = fetched;
@@ -392,12 +408,12 @@ impl Cache {
                 // validators; the staging file drops unused.
                 let path = self
                     .store
-                    .get_blob_hinted(key, &ext_from_url(chosen_url))
+                    .get_blob_hinted(key, &ext_from_url(req.resolved_url))
                     .ok_or_else(|| Error::Integrity {
                         key: key.to_string(),
                         detail: "304 Not Modified but no cached blob present".to_string(),
                     })?;
-                let mut manifest = prior.cloned().ok_or_else(|| Error::Integrity {
+                let mut manifest = prior.ok_or_else(|| Error::Integrity {
                     key: key.to_string(),
                     detail: "304 Not Modified with no prior manifest".to_string(),
                 })?;
@@ -439,7 +455,13 @@ impl Cache {
                     }
                 }
 
-                let ext = ext_from_url(chosen_url);
+                if let Some(mut old) = prior {
+                    // An interrupted publish must leave the old validators unusable.
+                    if old.sha256_content != sha && old.validator_url_sha256.take().is_some() {
+                        self.store.put_meta(key, &old)?;
+                    }
+                }
+                let ext = ext_from_url(req.resolved_url);
                 let path = self.store.commit_blob(key, staging, &ext)?;
                 // A download always wins over an earlier recorded absence.
                 self.store.remove_absent(key)?;
@@ -454,6 +476,8 @@ impl Cache {
                     source_loader: req.source_loader.map(str::to_string),
                     // The manifest records the *canonical* URL, never a mirror.
                     url: req.resolved_url.to_string(),
+                    validator_url_sha256: (result.etag.is_some() || result.last_modified.is_some())
+                        .then_some(candidate_hash),
                 };
                 self.store.put_meta(key, &manifest)?;
                 Ok(CachedBlob {

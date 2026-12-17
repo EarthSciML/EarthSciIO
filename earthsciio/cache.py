@@ -31,8 +31,8 @@ either — offline trades freshness for hermeticity by design
 
 **Mirror failover** behind the ESS ``open_with_fallback`` seam: pass
 ``mirrors=[...]`` and the canonical URL is tried first, then each mirror in
-order; the manifest and key always record the **canonical** URL, never the
-mirror that happened to serve the bytes.
+order. The canonical URL determines the cache key and the manifest's ``url``
+field. A fingerprint of the serving URL scopes stored validators.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ from __future__ import annotations
 import os
 import pathlib
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from . import validate
 from .auth import coerce_auth
@@ -288,11 +288,14 @@ class Cache:
         self, resolved_url, key, source_loader, auth_realm, expected_checksum, mirrors
     ) -> CacheEntry:
         prior = self.store.get_meta(key)
-        conditional = None
-        # The manifest records only the canonical URL. With mirrors configured,
-        # we cannot know which candidate supplied these validators.
-        if not mirrors and prior is not None and (prior.etag or prior.last_modified):
-            conditional = {"etag": prior.etag, "last_modified": prior.last_modified}
+        validators = None
+        if (
+            prior is not None
+            and prior.validator_url_sha256 is not None
+            and (not expected_checksum or prior.sha256_content.lower() == expected_checksum.lower())
+            and (prior.etag or prior.last_modified)
+        ):
+            validators = {"etag": prior.etag, "last_modified": prior.last_modified}
         # Resolve auth up front: a declared-but-unknown realm is fail-closed.
         resolver = self.auth.resolve(auth_realm)
 
@@ -303,6 +306,10 @@ class Cache:
         # transient failure among them) — see TransportError.not_found.
         errs: list[BaseException] = []
         for candidate in candidates:
+            candidate_hash = cache_key(candidate)
+            conditional = (
+                validators if validators and prior.validator_url_sha256 == candidate_hash else None
+            )
             try:
                 transport = transport_registry.create(scheme_of(candidate))
             except Exception as exc:  # unknown scheme / registration gap
@@ -332,6 +339,9 @@ class Cache:
                     failed = True
                     break
                 try:
+                    if result.status == NOT_MODIFIED and attempt is None:
+                        _safe_unlink(staged)
+                        raise _StaleValidators(resolved_url)
                     return self._commit(
                         resolved_url,
                         key,
@@ -340,17 +350,20 @@ class Cache:
                         source_loader,
                         auth_realm,
                         expected_checksum,
+                        candidate_hash,
+                        prior,
                     )
                 except _StaleValidators as exc:
                     if attempt is None:  # already unconditional — genuinely broken
-                        last_err = RuntimeError(
-                            "304 Not Modified with no cached blob, even unconditionally"
-                        )
+                        last_err = RuntimeError("304 Not Modified on an unconditional request")
                         errs.append(last_err)
                         failed = True
                         break
                     last_err = exc
                     continue  # retry this same candidate without validators
+                except Exception:
+                    _safe_unlink(staged)
+                    raise
             if failed:
                 continue
 
@@ -365,11 +378,12 @@ class Cache:
         source_loader,
         auth_realm,
         expected_checksum,
+        candidate_hash,
+        prior,
     ) -> CacheEntry:
         if result.status == NOT_MODIFIED:
             _safe_unlink(staged)
             blob = self.store.get_blob(key)
-            prior = self.store.get_meta(key)
             if blob is None or prior is None:
                 # Validators survived but the blob did not — a pruned store, a
                 # manual blob eviction, a partially-restored cache. The
@@ -378,10 +392,8 @@ class Cache:
                 # UNCONDITIONALLY rather than failing forever.
                 raise _StaleValidators(resolved_url)
             # Refresh fetched_at (and any echoed validators); blob/hash unchanged.
-            updated = Manifest(
-                url=prior.url,
-                sha256_content=prior.sha256_content,
-                bytes=prior.bytes,
+            updated = replace(
+                prior,
                 fetched_at=utc_now_rfc3339(),
                 etag=result.etag or prior.etag,
                 last_modified=result.last_modified or prior.last_modified,
@@ -395,7 +407,6 @@ class Cache:
         size = os.path.getsize(staged)
         digest = sha256_file(staged)
         if expected_checksum and digest.lower() != expected_checksum.lower():
-            _safe_unlink(staged)
             raise IntegrityError(
                 f"checksum mismatch for {resolved_url}",
                 key=key,
@@ -403,6 +414,9 @@ class Cache:
                 actual=digest,
             )
         ext = ext_from_url(resolved_url)
+        if prior and prior.validator_url_sha256 and prior.sha256_content != digest:
+            # If publication is interrupted, old validators cannot vouch for new bytes.
+            self.store.put_meta(key, replace(prior, validator_url_sha256=None))
         blob = self.store.put_blob(key, staged, ext)
         remove_absent = getattr(self.store, "remove_absent", None)
         if remove_absent is not None:  # a download always wins over an absence
@@ -416,6 +430,7 @@ class Cache:
             last_modified=result.last_modified,
             source_loader=source_loader,
             auth_realm=auth_realm,
+            validator_url_sha256=candidate_hash if result.etag or result.last_modified else None,
         )
         self.store.put_meta(key, manifest)
         return CacheEntry(key, blob, manifest, DOWNLOADED)

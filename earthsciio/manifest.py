@@ -33,10 +33,11 @@ class Manifest:
     source_loader: str | None = None
     auth_realm: str | None = None
     schema: str = MANIFEST_SCHEMA_TAG
+    validator_url_sha256: str | None = None
 
     def to_dict(self) -> dict:
-        """All nine fields, always present (the key carries ``null`` when N/A)."""
-        return {
+        """The nine base fields, plus validator provenance when known."""
+        obj = {
             "schema": self.schema,
             "url": self.url,
             "etag": self.etag,
@@ -47,6 +48,9 @@ class Manifest:
             "source_loader": self.source_loader,
             "auth_realm": self.auth_realm,
         }
+        if self.validator_url_sha256 is not None:
+            obj["validator_url_sha256"] = self.validator_url_sha256
+        return obj
 
     def to_json(self) -> str:
         """Serialize exactly as the corpus does: sorted keys, indent 2, newline."""
@@ -64,6 +68,7 @@ class Manifest:
             source_loader=obj.get("source_loader"),
             auth_realm=obj.get("auth_realm"),
             schema=obj.get("schema", MANIFEST_SCHEMA_TAG),
+            validator_url_sha256=obj.get("validator_url_sha256"),
         )
 
     @classmethod

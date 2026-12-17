@@ -230,8 +230,49 @@ def test_mirror_failover_does_not_reuse_another_mirrors_validator(
     cache = Cache(root=cache_root)
     mirrors = [mirror_a, mirror_b]
     assert cache.fetch(canonical, mirrors=mirrors).path.read_bytes() == b"newer"
+    assert cache.fetch(canonical, mirrors=mirrors).status == "not_modified"
     del available[mirror_a]
     assert cache.fetch(canonical, mirrors=mirrors).path.read_bytes() == b"older"
+
+
+def test_revalidation_scopes_validators_to_the_serving_url(cache_root, monkeypatch):
+    from dataclasses import replace
+
+    from earthsciio.backends.http import HttpTransport
+    from earthsciio.errors import TransportError
+    from earthsciio.transport import DOWNLOADED, NOT_MODIFIED, FetchResult
+
+    primary = "http://primary.example/data.nc"
+    mirror = "http://mirror.example/data.nc?signature=synthetic-secret"
+    available = {mirror: b"mirror data"}
+    etag = '"v1"'
+
+    def fetch(self, url, dest, conditional, auth):
+        if url not in available:
+            raise TransportError("origin unavailable")
+        if conditional and conditional.get("etag") == etag:
+            return FetchResult(NOT_MODIFIED)
+        pathlib.Path(dest).write_bytes(available[url])
+        return FetchResult(DOWNLOADED, etag=etag)
+
+    monkeypatch.setattr(HttpTransport, "fetch", fetch)
+    cache = Cache(root=cache_root)
+    options = {"temporal": Temporal.incomplete(3600)}
+    first = cache.fetch(primary, mirrors=[mirror], **options)
+    assert first.manifest.validator_url_sha256 == cache_key(mirror)
+    assert "synthetic-secret" not in first.manifest.to_json()
+    assert cache.fetch(primary, mirrors=[mirror], **options).status == "not_modified"
+
+    available[primary] = b"primary data"
+    recovered = cache.fetch(primary, **options)
+    assert recovered.status == "downloaded"
+    assert recovered.path.read_bytes() == b"primary data"
+    assert cache.fetch(primary, **options).status == "not_modified"
+
+    # A manifest from an older writer has validators without a serving URL.
+    cache.store.put_meta(first.key, replace(recovered.manifest, validator_url_sha256=None))
+    assert cache.fetch(primary, **options).status == "downloaded"
+    assert cache.fetch(primary, **options).status == "not_modified"
 
 
 # --------------------------------------------------------------------------- #

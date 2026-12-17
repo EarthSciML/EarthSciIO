@@ -76,6 +76,7 @@ Schema: [`schemas/manifest.schema.json`](schemas/manifest.schema.json).
 | `url` | string | **yes** | the resolved source URL (its sha256 is `key`) |
 | `etag` | string \| null | yes¹ | HTTP ETag, for conditional GET (`If-None-Match`) |
 | `last_modified` | string \| null | yes¹ | HTTP Last-Modified, for `If-Modified-Since` |
+| `validator_url_sha256` | hex(64) | no | sha256 of the exact UTF-8 candidate URL that supplied the validators, using the encoding in §1 |
 | `sha256_content` | hex(64) | **yes** | sha256 of the blob bytes (self-pinned integrity) |
 | `bytes` | int ≥ 0 | **yes** | blob size; MUST equal the on-disk length |
 | `fetched_at` | RFC 3339 UTC | **yes** | when the blob was fetched |
@@ -91,6 +92,9 @@ The manifest maps the bead's required fields directly:
 Credentials are **never** written to the manifest (only the realm name). The
 `.esm` contract carries no cache/auth/checksum fields — those are runtime-only
 and owned here, consistent with the ESS schema's stated intent.
+
+Older entries omit `validator_url_sha256` and can still be read. Older Rust
+readers reject manifests with the field, including during offline reads.
 
 ### 3.1 Absence markers — `absent/<key>.json`
 
@@ -184,9 +188,9 @@ decided in this order (first applicable wins):
    with **no network access at all**. An implementation MUST NOT revalidate one.
 3. **Revalidation** — if `etag`/`last_modified` are stored, revalidate with
    `If-None-Match` / `If-Modified-Since`. A `304 Not Modified` validates the
-   cached blob for reuse. When mirrors are configured, fetch unconditionally
-   because the manifest records only the canonical URL and cannot identify the
-   candidate that supplied the validators.
+   cached blob for reuse. Send validators only to a candidate whose URL hashes
+   to `validator_url_sha256`. An entry without that field is fetched
+   unconditionally when revalidation is due.
 4. **TTL from `temporal`** — a current/incomplete period ⇒ short TTL.
 
 Rules 2 and 3 were previously the other way round, on the reasoning that
@@ -260,8 +264,8 @@ Two consequences, both deliberate:
   ([offline-mode.md](offline-mode.md)), where rung 0 does not run and the cache
   is the source of record by declaration, not by accident.
 - **A `file://` canonical with mirrors configured** whose file is `missing` or
-  `unknown` re-ingests through the mirrors on every read using unconditional
-  requests (§4 rule 3).
+  `unknown` retries the mirrors on every read. The mirror that supplied the
+  cached bytes can return `304` when it supplied validators (§4 rule 3).
 
 All three tracks apply this rule.
 
@@ -371,6 +375,8 @@ Multiple polecats/processes share one `/scratch.local` cache, so a fetch is:
    Julia `mkpidlock`, Rust `fs2`, Python `fcntl`/`filelock`), **re-check**
    (another process may have just filled it), download to `tmp/<uuid>.part`,
    verify, **atomically rename** into `blobs/`, then write `meta/<key>.json`.
+   Before replacing a blob with different bytes, clear the old validator
+   provenance so an interrupted write cannot reuse those validators.
 
 The atomic rename is the real guarantee — a reader never sees a partial file
 even without taking the lock. The advisory lock merely prevents redundant

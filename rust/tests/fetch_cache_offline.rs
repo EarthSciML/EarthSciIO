@@ -310,7 +310,7 @@ fn failover_fetches_a_mirror_without_another_mirrors_validator() {
         || {},
     );
     let b = spawn_mock_server(b"from B".to_vec(), "\"v1\"");
-    let mirror_b = format!("http://127.0.0.1:{}/x.nc", b.port);
+    let mirror_b = format!("http://127.0.0.1:{}/x.bin", b.port);
     let tmp = tempfile::tempdir().unwrap();
     let canonical = format!("file://{}/missing.nc", tmp.path().display());
     let cache = Cache::builder()
@@ -323,7 +323,15 @@ fn failover_fetches_a_mirror_without_another_mirrors_validator() {
     let first = cache.fetch(&request).unwrap();
     assert_eq!(std::fs::read(first.path).unwrap(), b"from A");
     let second = cache.fetch(&request).unwrap();
-    assert_eq!(std::fs::read(second.path).unwrap(), b"from B");
+    assert_eq!(std::fs::read(&second.path).unwrap(), b"from B");
+    assert_eq!(
+        second.manifest.validator_url_sha256,
+        Some(cache_key(&mirror_b))
+    );
+    let third = cache.fetch(&request).unwrap();
+    assert_eq!(std::fs::read(&third.path).unwrap(), b"from B");
+    assert_eq!(b.gets.load(Ordering::SeqCst), 1);
+    assert_eq!(b.not_modified.load(Ordering::SeqCst), 1);
 }
 
 fn serve_once(reply: &'static [u8], before_reply: impl FnOnce() + Send + 'static) -> String {

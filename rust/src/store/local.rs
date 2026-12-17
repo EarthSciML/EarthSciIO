@@ -197,6 +197,12 @@ impl Store for LocalStore {
         let dir = self.fanout_dir(key);
         create_dir_all(&dir)?;
         let dst = self.blob_path(key, ext);
+        // Older writes using a mirror's extension may occupy a different slot.
+        if !dst.is_file() && self.meta_path(key).is_file() {
+            while let Some(old) = self.find_blob(key) {
+                remove_if_present(&old)?;
+            }
+        }
         // Atomic rename from staging (same filesystem) into the blob slot. If a
         // racing process committed first, rename replaces atomically — the
         // content is identical (same key), so this is safe.
@@ -274,6 +280,7 @@ mod tests {
             sha256_content: sha.to_string(),
             source_loader: None,
             url: key_url.to_string(),
+            validator_url_sha256: None,
         }
     }
 

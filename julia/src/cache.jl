@@ -539,15 +539,12 @@ function _locked_fetch(
         end
 
         meta = get_meta(c.store, key)
-        # The manifest does not identify which candidate supplied validators.
-        # Force a full GET when there are mirrors or no cached blob.
-        conditional = (isempty(mirrors) && bp !== nothing && meta !== nothing) ?
-            (etag = meta.etag, last_modified = meta.last_modified) : NamedTuple()
         staged = staging_path(c.store)
         try
-            res = try
+            res, candidate_hash = try
                 _fetch_candidates(
-                    c, String(url), mirrors, staged, conditional, auth_realm, store_read
+                    c, String(url), mirrors, staged, bp === nothing ? nothing : meta,
+                    auth_realm, store_read
                 )
             catch err
                 # Every candidate said "not found": record it for a caller to
@@ -564,19 +561,24 @@ function _locked_fetch(
                 bp2 = get_blob(c.store, key)
                 bp2 === nothing &&
                     error("transport reported 304 but no cached blob present for $url")
-                newmeta = _touch_fetched_at(meta)
-                newmeta === nothing || put_meta!(c.store, key, newmeta)
+                newmeta = _update_manifest(meta; fetched_at = rfc3339_utc())
+                put_meta!(c.store, key, newmeta)
                 return CacheEntry(key, bp2, newmeta, :not_modified)
             end
 
             sha = bytes2hex(open(sha256, staged))
             nbytes = filesize(staged)
+            if meta !== nothing && meta.validator_url_sha256 !== nothing && meta.sha256_content != sha
+                # An interrupted publish must leave the old validators unusable.
+                put_meta!(c.store, key, _update_manifest(meta; validator_url_sha256 = nothing))
+            end
             committed = put_blob!(c.store, key, staged; ext = url_ext(url))
             remove_absent!(c.store, key)   # a download always wins over an absence
             manifest = Manifest(
                 String(url), res.etag, res.last_modified, sha,
                 nbytes, rfc3339_utc(),
-                _strornothing(source_loader), _strornothing(auth_realm)
+                _strornothing(source_loader), _strornothing(auth_realm),
+                res.etag === nothing && res.last_modified === nothing ? nothing : candidate_hash
             )
             put_meta!(c.store, key, manifest)
             return CacheEntry(key, committed, manifest, :downloaded)
@@ -589,7 +591,7 @@ end
 # Download the first candidate that succeeds — the primary URL, then each mirror
 # in order — into `staged`. A failure of every candidate rethrows the primary's
 # error when there were no mirrors (unchanged behaviour), else names them all.
-function _fetch_candidates(c::Cache, url::String, mirrors, staged, conditional, auth_realm, store_read)
+function _fetch_candidates(c::Cache, url::String, mirrors, staged, meta, auth_realm, store_read)
     candidates = String[url; mirrors]
     # Resolved once, before any candidate: an auth error is the caller's, not a
     # failed mirror, so it is thrown as itself rather than retried per mirror.
@@ -598,12 +600,19 @@ function _fetch_candidates(c::Cache, url::String, mirrors, staged, conditional, 
     for cand in candidates
         try
             transport = TRANSPORT_REGISTRY[url_scheme(cand)]
-            return fetch!(
+            candidate_hash = cache_key(cand)
+            conditional = meta !== nothing && meta.validator_url_sha256 == candidate_hash &&
+                (meta.etag !== nothing || meta.last_modified !== nothing) ?
+                (etag = meta.etag, last_modified = meta.last_modified) : NamedTuple()
+            res = fetch!(
                 transport, cand, staged;
                 conditional = conditional,
                 auth = auth,
                 store_read = store_read
             )
+            res.status == :not_modified && isempty(conditional) &&
+                error("304 Not Modified on an unconditional request")
+            return res, candidate_hash
         catch err
             err isa InterruptException && rethrow()
             length(candidates) == 1 && rethrow()
@@ -620,8 +629,7 @@ function _fetch_candidates(c::Cache, url::String, mirrors, staged, conditional, 
     error("all $(length(candidates)) candidate URLs failed for $url ($detail)")
 end
 
-_touch_fetched_at(::Nothing) = nothing
-_touch_fetched_at(m::Manifest) = Manifest(
-    m.url, m.etag, m.last_modified,
-    m.sha256_content, m.bytes, rfc3339_utc(), m.source_loader, m.auth_realm
+_update_manifest(m::Manifest; fetched_at = m.fetched_at, validator_url_sha256 = m.validator_url_sha256) = Manifest(
+    m.url, m.etag, m.last_modified, m.sha256_content, m.bytes,
+    fetched_at, m.source_loader, m.auth_realm, validator_url_sha256
 )

@@ -457,6 +457,7 @@ mod tests {
             sha256_content: "abc123".to_string(),
             source_loader: None,
             url: "https://x/y".to_string(),
+            validator_url_sha256: None,
         }
     }
 
@@ -547,6 +548,7 @@ mod tests {
             sha256_content: crate::key::sha256_hex(body),
             source_loader: None,
             url: "file:///corpus/x.csv".to_string(),
+            validator_url_sha256: None,
         }
     }
 

@@ -42,6 +42,7 @@ fn manifest_for(src: &Path, body: &[u8]) -> Manifest {
         sha256_content: sha256_hex(body),
         source_loader: None,
         url: format!("file://{}", src.display()),
+        validator_url_sha256: None,
     }
 }
 

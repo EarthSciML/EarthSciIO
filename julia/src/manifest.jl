@@ -23,15 +23,18 @@ struct Manifest
     fetched_at::String
     source_loader::Union{String, Nothing}
     auth_realm::Union{String, Nothing}
+    validator_url_sha256::Union{String, Nothing}
 end
+
+Manifest(url, etag, lm, sha, bytes, fetched_at, loader, realm) =
+    Manifest(url, etag, lm, sha, bytes, fetched_at, loader, realm, nothing)
 
 _strornothing(::Nothing) = nothing
 _strornothing(x::AbstractString) = String(x)
 
-"""Manifest as an ordered-by-key `Dict` ready for JSON serialization. Optional
-fields are emitted as JSON `null` (never omitted) — the key is always present."""
+"""Manifest as a `Dict` ready for JSON serialization."""
 function manifest_dict(m::Manifest)
-    return Dict{String, Any}(
+    d = Dict{String, Any}(
         "schema" => MANIFEST_SCHEMA,
         "url" => m.url,
         "etag" => m.etag,
@@ -42,6 +45,8 @@ function manifest_dict(m::Manifest)
         "source_loader" => m.source_loader,
         "auth_realm" => m.auth_realm,
     )
+    m.validator_url_sha256 === nothing || (d["validator_url_sha256"] = m.validator_url_sha256)
+    return d
 end
 
 """Atomically write `m` to `path` as pretty, sorted JSON (a concurrent reader
@@ -100,6 +105,7 @@ function read_manifest(path::AbstractString)::Union{Manifest, Nothing}
         String(d["fetched_at"]),
         _strornothing(get(d, "source_loader", nothing)),
         _strornothing(get(d, "auth_realm", nothing)),
+        _strornothing(get(d, "validator_url_sha256", nothing)),
     )
 end
 

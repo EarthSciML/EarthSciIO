@@ -86,7 +86,7 @@ end
         aged = EarthSciIO.Manifest(
             m.url, m.etag, m.last_modified, m.sha256_content,
             m.bytes, "2000-01-01T00:00:00Z", m.source_loader,
-            m.auth_realm
+            m.auth_realm, m.validator_url_sha256
         )
         EarthSciIO.put_meta!(c.store, key, aged)
         @test fetch_blob(c, url; ttl = 3600).status == :not_modified
@@ -110,6 +110,7 @@ end
         mirror_a, mirror_b = "http://127.0.0.1:$port_a/x.nc", "http://127.0.0.1:$port_b/x.nc"
         mirrors = [mirror_a, mirror_b]
         @test read(fetch_blob(c, canonical; mirrors = mirrors).path) == b"from A"
+        @test fetch_blob(c, canonical; mirrors = mirrors).status == :not_modified
         close(a)
         @test read(fetch_blob(c, canonical; mirrors = mirrors).path) == b"from B"
     finally
