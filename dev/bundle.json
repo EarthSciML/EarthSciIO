@@ -1,0 +1,22 @@
+{
+  "id": "io",
+  "title": "EarthSciIO",
+  "description": "Data-provider library: URL download, a shared content-addressed cache, and native-grid readers for Python, Julia and Rust.",
+  "repo": "EarthSciML/EarthSciIO",
+  "nav": [
+    {
+      "title": "Overview",
+      "path": "overview/"
+    },
+    {
+      "title": "Spec",
+      "path": "generated/spec/"
+    },
+    {
+      "title": "API",
+      "path": "generated/api/"
+    }
+  ],
+  "sha": "da81f59fb0c8851b27b35fb90dbe48cba59b6be7",
+  "version": "dev"
+}
