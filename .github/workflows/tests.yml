@@ -33,7 +33,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Holds a pull request's CI until a reviewer of the `pr-ci` environment
+  # (normally codebot, once it has reviewed the commit) approves the run.
+  # On other events it passes at once. Don't skip it there instead: a skipped job
+  # also skips all jobs after it that don't override `if`, so CI on main and
+  # releases would silently shrink.
+  approve:
+    name: CI approval (tests)
+    runs-on: ubuntu-latest
+    permissions: {}
+    environment:
+      name: ${{ github.event_name == 'pull_request' && 'pr-ci' || '' }}   # only pull requests wait
+      deployment: false
+    steps:
+      - run: echo "CI approved"
+
   python:
+    needs: approve
     name: Python unit suite
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -54,6 +70,7 @@ jobs:
         run: pytest -q --durations=10
 
   python-lean:
+    needs: approve
     name: Python, no optional extras
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -80,6 +97,7 @@ jobs:
         run: pytest -q -rs
 
   rust:
+    needs: approve
     name: Rust unit + integration suite
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -96,6 +114,7 @@ jobs:
         run: cargo test --locked
 
   julia:
+    needs: approve
     name: Julia unit suite
     runs-on: ubuntu-latest
     timeout-minutes: 30
