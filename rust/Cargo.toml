@@ -141,7 +141,8 @@ zarrs = "0.23"
 # `parse_url` (no options — a builder that reads no environment and cannot
 # express an endpoint). See src/format/zarr_object_store.rs for how a caller
 # passes one.
-object_store = { version = "0.14", optional = true, features = [
+# 0.14.3 requires Rust 1.95, but object-store CI runs on 1.94.
+object_store = { version = "=0.14.2", optional = true, features = [
     "aws",
     "gcp",
     "azure",
