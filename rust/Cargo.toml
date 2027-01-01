@@ -141,14 +141,15 @@ zarrs = "0.23"
 # `parse_url` (no options — a builder that reads no environment and cannot
 # express an endpoint). See src/format/zarr_object_store.rs for how a caller
 # passes one.
-object_store = { version = "0.14", optional = true, features = [
+# 0.14.3 requires Rust 1.95, but object-store CI runs on 1.94.
+object_store = { version = "=0.14.2", optional = true, features = [
     "aws",
     "gcp",
     "azure",
     "http",
 ] }
 # The direct read adapter uses 0.7.0's bounded full-range GET as a fallback.
-zarrs_object_store = { version = "=0.7.1", optional = true }
+zarrs_object_store = { version = "=0.7.0", optional = true }
 tokio = { version = "1", optional = true, default-features = false, features = ["rt-multi-thread"] }
 url = { version = "2", optional = true }
 
